@@ -1,0 +1,55 @@
+"""Pydantic schemas for dataset and dataset entry payloads."""
+
+import uuid
+from datetime import datetime
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class DatasetCreate(BaseModel):
+    """Payload for creating a dataset."""
+
+    name: str = Field(min_length=1, max_length=255)
+    description: str | None = None
+
+
+class DatasetRead(BaseModel):
+    """Representation of a stored dataset."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    name: str
+    description: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class DatasetEntryCreate(BaseModel):
+    """Payload for creating a dataset entry.
+
+    Only ``user_query`` is required, matching the spec's dataset
+    structure; the expected answer is explicitly optional.
+    """
+
+    user_query: str = Field(min_length=1)
+    retrieved_context: list[Any] | None = None
+    expected_answer: str | None = None
+    evaluation_criteria: dict[str, Any] | None = None
+
+
+class DatasetEntryRead(BaseModel):
+    """Representation of a stored dataset entry."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    dataset_id: uuid.UUID
+    position: int
+    user_query: str
+    retrieved_context: list[Any] | None
+    expected_answer: str | None
+    evaluation_criteria: dict[str, Any] | None
+    created_at: datetime
+    updated_at: datetime
