@@ -4,10 +4,15 @@ import uuid
 from collections.abc import Sequence
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import Dataset, DatasetEntry
 from .schemas import DatasetCreate, DatasetEntryCreate
+
+# Number of attempts create_many() makes when a concurrent writer
+# claims the same (dataset_id, position) pairs.
+_POSITION_ATTEMPTS = 3
 
 
 class DatasetRepository:
@@ -68,29 +73,13 @@ class DatasetEntryRepository:
         self._session = session
 
     async def create(
-        self,
-        dataset_id: uuid.UUID,
-        *,
-        user_query: str,
-        retrieved_context: list | None = None,
-        expected_answer: str | None = None,
-        evaluation_criteria: dict | None = None,
+        self, dataset_id: uuid.UUID, entry: DatasetEntryCreate
     ) -> DatasetEntry | None:
         """Create an entry in the given dataset.
 
         Returns None when the dataset does not exist.
         """
-        records = await self.create_many(
-            dataset_id,
-            [
-                DatasetEntryCreate(
-                    user_query=user_query,
-                    retrieved_context=retrieved_context,
-                    expected_answer=expected_answer,
-                    evaluation_criteria=evaluation_criteria,
-                )
-            ],
-        )
+        records = await self.create_many(dataset_id, [entry])
         if records is None:
             return None
         return records[0]
@@ -105,24 +94,38 @@ class DatasetEntryRepository:
         Entries are assigned sequential ``position`` values so that
         dataset ordering is stable for downstream consumers. Returns
         None when the dataset does not exist.
-        """
-        if await self._session.get(Dataset, dataset_id) is None:
-            return None
 
-        position = await self._next_position(dataset_id)
-        records = [
-            DatasetEntry(
-                dataset_id=dataset_id,
-                position=position + index,
-                **entry.model_dump(),
-            )
-            for index, entry in enumerate(entries)
-        ]
-        self._session.add_all(records)
-        await self._session.commit()
-        for record in records:
-            await self._session.refresh(record)
-        return records
+        Positions are computed as ``max(position) + 1``. When a
+        concurrent writer commits entries for the same dataset between
+        the max read and this insert, the ``(dataset_id, position)``
+        unique constraint rejects the collision; the insert is then
+        retried with freshly computed positions.
+        """
+        for attempt in range(1, _POSITION_ATTEMPTS + 1):
+            if await self._session.get(Dataset, dataset_id) is None:
+                return None
+
+            position = await self._next_position(dataset_id)
+            records = [
+                DatasetEntry(
+                    dataset_id=dataset_id,
+                    position=position + index,
+                    **entry.model_dump(),
+                )
+                for index, entry in enumerate(entries)
+            ]
+            self._session.add_all(records)
+            try:
+                await self._session.commit()
+            except IntegrityError:
+                await self._session.rollback()
+                if attempt == _POSITION_ATTEMPTS:
+                    raise
+                continue
+            for record in records:
+                await self._session.refresh(record)
+            return records
+        raise RuntimeError("unreachable: create_many retry loop exhausted")
 
     async def get(self, entry_id: uuid.UUID) -> DatasetEntry | None:
         """Return the entry with the given id, or None."""

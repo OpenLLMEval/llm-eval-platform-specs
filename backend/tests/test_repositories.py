@@ -133,7 +133,9 @@ async def test_entry_with_only_required_fields_persists(session) -> None:
     entries = DatasetEntryRepository(session)
 
     dataset = await datasets.create(DatasetCreate(name="minimal"))
-    created = await entries.create(dataset.id, user_query="Only a query")
+    created = await entries.create(
+        dataset.id, DatasetEntryCreate(user_query="Only a query")
+    )
 
     assert created is not None
     fetched = await entries.get(created.id)
@@ -153,7 +155,7 @@ async def test_entries_append_after_existing_positions(session) -> None:
         dataset.id,
         [DatasetEntryCreate(user_query=f"q{i}") for i in range(3)],
     )
-    await entries.create(dataset.id, user_query="appended")
+    await entries.create(dataset.id, DatasetEntryCreate(user_query="appended"))
 
     fetched = await entries.list_for_dataset(dataset.id)
     assert [entry.user_query for entry in fetched] == [
@@ -167,7 +169,12 @@ async def test_entries_append_after_existing_positions(session) -> None:
 async def test_entry_for_missing_dataset_returns_none(session) -> None:
     entries = DatasetEntryRepository(session)
 
-    assert await entries.create(uuid.uuid4(), user_query="orphan") is None
+    assert (
+        await entries.create(
+            uuid.uuid4(), DatasetEntryCreate(user_query="orphan")
+        )
+        is None
+    )
     assert (
         await entries.create_many(
             uuid.uuid4(), [DatasetEntryCreate(user_query="orphan")]
@@ -196,7 +203,9 @@ async def test_entry_positions_are_unique_per_dataset(session) -> None:
     entries = DatasetEntryRepository(session)
 
     dataset = await datasets.create(DatasetCreate(name="unique-positions"))
-    created = await entries.create(dataset.id, user_query="first")
+    created = await entries.create(
+        dataset.id, DatasetEntryCreate(user_query="first")
+    )
     assert created is not None
 
     duplicate = DatasetEntry(
@@ -209,12 +218,61 @@ async def test_entry_positions_are_unique_per_dataset(session) -> None:
         await session.commit()
 
 
+async def test_create_many_retries_on_position_collision(
+    session, monkeypatch
+) -> None:
+    """A position collision with a concurrent writer is retried.
+
+    Simulates a concurrent create_many() committing an entry between
+    our max-position read and our insert: the first attempt collides
+    on the (dataset_id, position) unique constraint, and the retry
+    recomputes positions from the committed maximum.
+    """
+    datasets = DatasetRepository(session)
+    entries = DatasetEntryRepository(session)
+
+    dataset = await datasets.create(DatasetCreate(name="retry"))
+    first = await entries.create(
+        dataset.id, DatasetEntryCreate(user_query="first")
+    )
+    assert first is not None
+
+    original_next_position = DatasetEntryRepository._next_position
+    calls = 0
+
+    async def stale_then_fresh(
+        repo: DatasetEntryRepository, dataset_id: uuid.UUID
+    ) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # Stale max: a concurrent writer already took position 0.
+            return 0
+        return await original_next_position(repo, dataset_id)
+
+    monkeypatch.setattr(
+        DatasetEntryRepository, "_next_position", stale_then_fresh
+    )
+
+    created = await entries.create_many(
+        dataset.id, [DatasetEntryCreate(user_query="second")]
+    )
+    assert calls == 2
+    assert created is not None
+    assert [record.position for record in created] == [1]
+
+    fetched = await entries.list_for_dataset(dataset.id)
+    assert [entry.user_query for entry in fetched] == ["first", "second"]
+
+
 async def test_deleting_dataset_cascades_to_entries(session) -> None:
     datasets = DatasetRepository(session)
     entries = DatasetEntryRepository(session)
 
     dataset = await datasets.create(DatasetCreate(name="cascade"))
-    created = await entries.create(dataset.id, user_query="to be removed")
+    created = await entries.create(
+        dataset.id, DatasetEntryCreate(user_query="to be removed")
+    )
     assert created is not None
 
     assert await datasets.delete(dataset.id) is True
