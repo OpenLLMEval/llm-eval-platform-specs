@@ -12,8 +12,10 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from llm_eval import db
+from llm_eval import main as main_module
 from llm_eval.main import create_app
 from llm_eval.repositories import DatasetEntryRepository, DatasetRepository
+from llm_eval.schemas import DatasetEntryCreate
 
 VALID_JSON_ENTRIES = [
     {
@@ -54,6 +56,44 @@ async def client(engine: AsyncEngine) -> AsyncIterator[AsyncClient]:
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
+
+
+@pytest.fixture
+async def auth_client(engine: AsyncEngine) -> AsyncIterator[AsyncClient]:
+    """An HTTP client for an app configured to require an API key."""
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def override() -> AsyncIterator[AsyncSession]:
+        async with factory() as session:
+            yield session
+
+    app = create_app()
+    app.state.settings = app.state.settings.model_copy(
+        update={"api_key": "test-api-key"}
+    )
+    app.dependency_overrides[db.get_session] = override
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client
+
+
+def upload_with_key(
+    client: AsyncClient,
+    api_key: str | None,
+    payload: bytes | str = b"[]",
+    *,
+    name: str = "auth",
+):
+    """Upload a JSON dataset, optionally authenticating with a key."""
+    if isinstance(payload, str):
+        payload = payload.encode("utf-8")
+    headers = {} if api_key is None else {"X-API-Key": api_key}
+    return client.post(
+        "/datasets/upload",
+        files={"file": ("dataset.json", payload, "application/json")},
+        data={"name": name},
+        headers=headers,
+    )
 
 
 def upload_json(
@@ -241,3 +281,103 @@ async def test_upload_empty_dataset_is_allowed(client: AsyncClient) -> None:
     body = response.json()
     assert body["name"] == "empty"
     assert body["entries"] == []
+
+
+async def test_upload_without_api_key_returns_401(
+    auth_client: AsyncClient,
+) -> None:
+    response = await upload_with_key(auth_client, None)
+
+    assert response.status_code == 401
+    assert "API key" in response.json()["detail"]
+
+
+async def test_upload_with_wrong_api_key_returns_401(
+    auth_client: AsyncClient,
+) -> None:
+    response = await upload_with_key(auth_client, "wrong-key")
+
+    assert response.status_code == 401
+
+
+async def test_upload_with_valid_api_key_succeeds(
+    auth_client: AsyncClient, session: AsyncSession
+) -> None:
+    response = await upload_with_key(
+        auth_client,
+        "test-api-key",
+        json.dumps([{"user_query": "authenticated query"}]),
+        name="auth",
+    )
+
+    assert response.status_code == 201
+    assert await DatasetRepository(session).get_by_name("auth") is not None
+
+
+async def test_upload_oversized_file_returns_413(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(main_module, "MAX_UPLOAD_BYTES", 64)
+    payload = json.dumps([{"user_query": "q" * 200}])
+
+    response = await upload_json(client, payload, name="big")
+
+    assert response.status_code == 413
+    assert "exceeds" in response.json()["detail"]
+
+
+async def test_upload_too_many_entries_returns_400(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("llm_eval.ingestion.MAX_ENTRIES", 1)
+    payload = json.dumps([{"user_query": "q1"}, {"user_query": "q2"}])
+
+    response = await upload_json(client, payload, name="many")
+
+    assert response.status_code == 400
+    assert "maximum" in response.json()["detail"]
+
+
+async def test_upload_duplicate_name_race_returns_409(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A duplicate insert that slips past the pre-check is still a 409."""
+
+    async def no_duplicate_found(self, name: str):
+        return None
+
+    monkeypatch.setattr(
+        DatasetRepository, "get_by_name", no_duplicate_found
+    )
+
+    first = await upload_json(
+        client, json.dumps([{"user_query": "q"}]), name="raced"
+    )
+    assert first.status_code == 201
+
+    second = await upload_json(
+        client, json.dumps([{"user_query": "q2"}]), name="raced"
+    )
+
+    assert second.status_code == 409
+    assert "already exists" in second.json()["detail"]
+
+
+async def test_failed_entry_persistence_leaves_no_dataset(
+    client: AsyncClient, session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The dataset and its entries persist atomically or not at all."""
+
+    def broken_dump(self, **kwargs):
+        raise RuntimeError("entry persistence failure")
+
+    monkeypatch.setattr(DatasetEntryCreate, "model_dump", broken_dump)
+
+    with pytest.raises(RuntimeError, match="entry persistence failure"):
+        await upload_json(
+            client, json.dumps([{"user_query": "q"}]), name="partial"
+        )
+
+    datasets = DatasetRepository(session)
+    assert await datasets.get_by_name("partial") is None
+    assert await datasets.list() == []

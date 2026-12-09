@@ -302,3 +302,22 @@ def test_csv_with_bom_is_accepted() -> None:
 def test_unsupported_file_extension_is_a_file_error() -> None:
     with pytest.raises(DatasetFileError, match="unsupported file"):
         load_entries("dataset.txt", b"user_query\na query\n")
+
+
+def test_unsupported_extension_error_lists_supported_extensions() -> None:
+    with pytest.raises(DatasetFileError) as excinfo:
+        load_entries("dataset.txt", b"user_query\na query\n")
+
+    assert str(excinfo.value) == (
+        "unsupported file 'dataset.txt': expected a .json or .csv dataset file"
+    )
+
+
+def test_too_many_entries_is_a_file_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("llm_eval.ingestion.MAX_ENTRIES", 2)
+    payload = json.dumps([{"user_query": f"q{index}"} for index in range(3)])
+
+    with pytest.raises(DatasetFileError, match="maximum"):
+        load_entries("dataset.json", payload.encode("utf-8"))

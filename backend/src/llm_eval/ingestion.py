@@ -25,11 +25,12 @@ from typing import Any
 
 from .schemas import DatasetEntryCreate
 
-SUPPORTED_EXTENSIONS = (".json", ".csv")
-
 JSON_FIELDS = ("retrieved_context", "evaluation_criteria")
 
 ENTRY_FIELDS = ("user_query", "retrieved_context", "expected_answer", "evaluation_criteria")
+
+MAX_ENTRIES = 10_000
+"""Maximum number of entries accepted in a single dataset file."""
 
 
 class DatasetFileError(Exception):
@@ -67,6 +68,10 @@ def load_entries(
     with all entry errors collected, not just the first.
     """
     raw_entries = _parse(filename, content)
+    if len(raw_entries) > MAX_ENTRIES:
+        raise DatasetFileError(
+            f"dataset exceeds the maximum of {MAX_ENTRIES} entries"
+        )
 
     errors: list[dict[str, Any]] = []
     entries: list[DatasetEntryCreate] = []
@@ -84,12 +89,12 @@ def load_entries(
 def _parse(filename: str | None, content: bytes) -> list[Any]:
     """Dispatch parsing on the uploaded filename's extension."""
     name = (filename or "").lower()
-    if name.endswith(".json"):
-        return _parse_json(content)
-    if name.endswith(".csv"):
-        return _parse_csv(content)
+    for extension in SUPPORTED_EXTENSIONS:
+        if name.endswith(extension):
+            return _EXTENSION_PARSERS[extension](content)
+    expected = " or ".join(SUPPORTED_EXTENSIONS)
     raise DatasetFileError(
-        f"unsupported file {filename!r}: expected a .json or .csv dataset file"
+        f"unsupported file {filename!r}: expected a {expected} dataset file"
     )
 
 
@@ -143,6 +148,16 @@ def _parse_csv(content: bytes) -> list[dict[str, Any]]:
                 entry[name] = value
         entries.append(entry)
     return entries
+
+
+_EXTENSION_PARSERS = {
+    ".json": _parse_json,
+    ".csv": _parse_csv,
+}
+"""Parsers by supported file extension — the single source of truth."""
+
+SUPPORTED_EXTENSIONS = tuple(_EXTENSION_PARSERS)
+"""File extensions accepted for dataset uploads."""
 
 
 def _validate_entry(

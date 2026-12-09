@@ -95,6 +95,20 @@ and the offending field:
 
 A dataset name that already exists returns `409`.
 
+### Authentication
+
+When the `LLM_EVAL_API_KEY` setting is configured, mutating dataset
+endpoints (`POST /datasets/upload`) require that key in the
+`X-API-Key` header; requests without a matching key are rejected
+with `401`. When the setting is unset, the service runs without
+authentication, which is intended for local development only.
+
+### Upload limits
+
+To protect the service from oversized payloads, uploads are capped:
+files larger than 10 MiB are rejected with `413`, and dataset files
+with more than 10,000 entries are rejected with `400`.
+
 ## Running the tests
 
 ```bash
