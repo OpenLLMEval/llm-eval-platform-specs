@@ -89,9 +89,9 @@ def load_entries(
 def _parse(filename: str | None, content: bytes) -> list[Any]:
     """Dispatch parsing on the uploaded filename's extension."""
     name = (filename or "").lower()
-    for extension in SUPPORTED_EXTENSIONS:
+    for extension, parse in _EXTENSION_PARSERS.items():
         if name.endswith(extension):
-            return _EXTENSION_PARSERS[extension](content)
+            return parse(content)
     expected = " or ".join(SUPPORTED_EXTENSIONS)
     raise DatasetFileError(
         f"unsupported file {filename!r}: expected a {expected} dataset file"

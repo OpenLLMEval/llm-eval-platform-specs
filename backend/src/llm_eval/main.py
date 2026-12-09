@@ -81,7 +81,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         tags=["datasets"],
         status_code=201,
         response_model=DatasetDetail,
-        dependencies=[Depends(require_api_key)],
+        dependencies=[Depends(_require_api_key)],
     )
     async def upload_dataset(
         file: UploadFile = File(
@@ -101,16 +101,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         are rejected with 422, reporting every invalid entry (field
         and entry position) in a single response. Valid uploads
         persist all entries. Files larger than ``MAX_UPLOAD_BYTES``
-        are rejected with 413. Requires the configured API key (if
-        any) in the ``X-API-Key`` header.
+        are rejected with 413. Requires the configured API key in the
+        ``X-API-Key`` header (unless unauthenticated access was
+        explicitly opted into at startup).
         """
-        if file.size is not None and file.size > MAX_UPLOAD_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail=f"uploaded file exceeds the {MAX_UPLOAD_BYTES}-byte limit",
-            )
-        # Read at most one byte past the cap so oversized streaming
-        # uploads (unknown Content-Length) are also detected.
+        # Read at most one byte past the cap so oversized uploads are
+        # detected whether or not their size is known up front.
         content = await file.read(MAX_UPLOAD_BYTES + 1)
         if len(content) > MAX_UPLOAD_BYTES:
             raise HTTPException(
@@ -184,21 +180,27 @@ def _name_from_filename(filename: str | None) -> str:
     return basename.rsplit(".", 1)[0].strip() if "." in basename else basename.strip()
 
 
-async def require_api_key(
+async def _require_api_key(
     request: Request,
     x_api_key: Annotated[str | None, Header()] = None,
 ) -> None:
-    """Authenticate mutating requests when an API key is configured.
+    """Authenticate mutating requests against the configured API key.
 
     The required key is read from the app's settings
-    (``LLM_EVAL_API_KEY``). When it is unset, the service runs without
-    authentication, which is intended for local development only. The
-    comparison uses ``secrets.compare_digest`` to avoid timing leaks.
+    (``LLM_EVAL_API_KEY``). Settings validation at startup fails
+    closed, so ``required`` is either a non-blank key or ``None`` with
+    an explicit ``LLM_EVAL_ALLOW_UNAUTHENTICATED`` opt-out in effect.
+    The comparison uses ``secrets.compare_digest`` over UTF-8 bytes to
+    avoid timing leaks and to stay well-defined for non-ASCII header
+    values (which ASGI decodes as latin-1 text).
     """
     required = request.app.state.settings.api_key
     if required is None:
+        # Explicit LLM_EVAL_ALLOW_UNAUTHENTICATED opt-out at startup.
         return
-    if x_api_key is None or not secrets.compare_digest(x_api_key, required):
+    if x_api_key is None or not secrets.compare_digest(
+        x_api_key.encode("utf-8"), required.encode("utf-8")
+    ):
         raise HTTPException(
             status_code=401, detail="missing or invalid API key"
         )

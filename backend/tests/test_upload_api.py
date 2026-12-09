@@ -79,12 +79,16 @@ async def auth_client(engine: AsyncEngine) -> AsyncIterator[AsyncClient]:
 
 def upload_with_key(
     client: AsyncClient,
-    api_key: str | None,
+    api_key: str | bytes | None,
     payload: bytes | str = b"[]",
     *,
     name: str = "auth",
 ):
-    """Upload a JSON dataset, optionally authenticating with a key."""
+    """Upload a JSON dataset, optionally authenticating with a key.
+
+    A bytes key is sent as-is, so tests can exercise non-ASCII
+    header values the way a real client would put them on the wire.
+    """
     if isinstance(payload, str):
         payload = payload.encode("utf-8")
     headers = {} if api_key is None else {"X-API-Key": api_key}
@@ -298,6 +302,16 @@ async def test_upload_with_wrong_api_key_returns_401(
     response = await upload_with_key(auth_client, "wrong-key")
 
     assert response.status_code == 401
+
+
+async def test_upload_with_non_ascii_api_key_returns_401(
+    auth_client: AsyncClient,
+) -> None:
+    """A non-ASCII key is rejected with 401, not a server error."""
+    response = await upload_with_key(auth_client, "cl\u00e9-s\u00e9cr\u00e8te".encode("latin-1"))
+
+    assert response.status_code == 401
+    assert "API key" in response.json()["detail"]
 
 
 async def test_upload_with_valid_api_key_succeeds(

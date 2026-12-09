@@ -32,6 +32,8 @@ honoured):
 | `LLM_EVAL_DATABASE_URL` | `postgresql+asyncpg://postgres:postgres@localhost:5432/llm_eval` | Database URL       |
 | `LLM_EVAL_APP_NAME`     | `LLM Evaluation Platform`                                        | Service name       |
 | `LLM_EVAL_DEBUG`        | `false`                                                          | Debug mode         |
+| `LLM_EVAL_API_KEY`      | *(none — required)*                                              | API key for mutating endpoints; must be non-blank when set |
+| `LLM_EVAL_ALLOW_UNAUTHENTICATED` | `false`                                               | Explicitly opt out of authentication (local development only) |
 
 ## Database migrations
 
@@ -97,11 +99,15 @@ A dataset name that already exists returns `409`.
 
 ### Authentication
 
-When the `LLM_EVAL_API_KEY` setting is configured, mutating dataset
-endpoints (`POST /datasets/upload`) require that key in the
-`X-API-Key` header; requests without a matching key are rejected
-with `401`. When the setting is unset, the service runs without
-authentication, which is intended for local development only.
+Authentication fails closed. The service refuses to start unless
+`LLM_EVAL_API_KEY` is configured: mutating dataset endpoints
+(`POST /datasets/upload`) require that key in the `X-API-Key` header,
+and requests without a matching key are rejected with `401`. Blank
+or whitespace-only keys are rejected as invalid configuration at
+startup.
+
+To run without authentication (local development only), explicitly
+opt in with `LLM_EVAL_ALLOW_UNAUTHENTICATED=true`.
 
 ### Upload limits
 
