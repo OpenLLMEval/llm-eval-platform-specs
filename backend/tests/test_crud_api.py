@@ -214,24 +214,68 @@ async def test_update_dataset_rename_to_existing_name_returns_409(
     assert "already exists" in response.json()["detail"]
 
 
-async def test_update_dataset_blank_name_returns_422(client: AsyncClient) -> None:
+async def test_update_dataset_strips_surrounding_whitespace_from_name(
+    client: AsyncClient,
+) -> None:
+    """Names are stripped first, like ingestion — a long-but-blank
+    padded name is not rejected for length."""
     created = await create_dataset(client)
 
     response = await client.patch(
-        f"/datasets/{created['id']}", json={"name": "   "}
+        f"/datasets/{created['id']}", json={"name": "  renamed  "}
     )
 
-    assert response.status_code == 422
-    assert "non-empty" in response.json()["detail"]
+    assert response.status_code == 200
+    assert response.json()["name"] == "renamed"
+
+    # A name over 255 characters only before stripping stays valid.
+    padded = " " * 100 + "x" * 200
+    response = await client.patch(
+        f"/datasets/{created['id']}", json={"name": padded}
+    )
+    assert response.status_code == 200
+    assert response.json()["name"] == "x" * 200
 
 
-async def test_update_dataset_name_too_long_returns_422(
+async def test_update_dataset_blank_name_returns_400(client: AsyncClient) -> None:
+    """Invalid names use the upload endpoint's 400 string detail."""
+    created = await create_dataset(client)
+
+    for invalid_name in ("", "   "):
+        response = await client.patch(
+            f"/datasets/{created['id']}", json={"name": invalid_name}
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == "dataset name must be a non-empty string"
+
+
+async def test_update_dataset_name_too_long_returns_400(
     client: AsyncClient,
 ) -> None:
+    """A name longer than 255 characters after stripping is rejected
+    with the same status and error shape as ingestion."""
     created = await create_dataset(client)
 
     response = await client.patch(
         f"/datasets/{created['id']}", json={"name": "x" * 256}
+    )
+
+    assert response.status_code == 400
+    assert (
+        response.json()["detail"] == "dataset name must be at most 255 characters"
+    )
+
+
+async def test_update_dataset_description_too_long_returns_422(
+    client: AsyncClient,
+) -> None:
+    """Descriptions are capped, bounding per-dataset storage."""
+    created = await create_dataset(client)
+
+    response = await client.patch(
+        f"/datasets/{created['id']}",
+        json={"description": "x" * 4097},
     )
 
     assert response.status_code == 422

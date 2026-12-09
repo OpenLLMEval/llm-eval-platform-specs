@@ -96,7 +96,9 @@ and the offending field:
 }
 ```
 
-A dataset name that already exists returns `409`.
+A dataset name that already exists returns `409`. The optional
+`description` form field is capped at 4096 characters; longer
+descriptions are rejected with `400`.
 
 ## Dataset and entry CRUD
 
@@ -112,10 +114,13 @@ documented below; datasets are represented with their entries.
   Unknown ids return `404`.
 - `PATCH /datasets/{id}` — partially update a dataset. Only fields
   present in the JSON payload are changed: `name` follows the same
-  rules as ingestion (non-empty, at most 255 characters, unique) and
-  may be omitted or sent as `null` to keep the current name;
-  `description` may be set to `null` to clear it. Renaming to an
-  existing name returns `409`.
+  rules as ingestion (non-empty after stripping, at most 255
+  characters, unique) and may be omitted or sent as `null` to keep
+  the current name; invalid names return `400` with the same string
+  error shape as the upload endpoint. `description` may be set to
+  `null` to clear it and is capped at 4096 characters (longer values
+  return `422`). Renaming to an existing name returns `409`;
+  unknown ids return `404`.
 - `DELETE /datasets/{id}` — delete a dataset and all of its entries
   (`204`). Unknown ids return `404`, and deleted datasets return
   `404` on subsequent access.
@@ -125,7 +130,8 @@ documented below; datasets are represented with their entries.
   Returns `404` when the dataset or entry is unknown, or when the
   entry belongs to a different dataset.
 - `PUT /datasets/{id}/entries/{entry_id}` — replace an entry's
-  content. The full entry payload is required and validated with the
+  content. The request body is a typed schema mirroring the entry
+  contract; the full entry payload is required and validated with the
   same rules as ingestion; invalid payloads return `422` with the
   same error shape as the upload endpoint (each error naming the
   entry's position and the offending field). The entry's position

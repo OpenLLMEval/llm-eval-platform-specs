@@ -264,6 +264,24 @@ async def test_upload_unsupported_format_returns_400(client: AsyncClient) -> Non
     assert "unsupported file" in response.json()["detail"]
 
 
+async def test_upload_description_too_long_returns_400(
+    client: AsyncClient,
+) -> None:
+    """Descriptions are capped, bounding per-dataset storage."""
+    response = await upload_json(
+        client,
+        json.dumps([{"user_query": "q"}]),
+        name="faq",
+        description="x" * 4097,
+    )
+
+    assert response.status_code == 400
+    assert (
+        response.json()["detail"]
+        == "dataset description must be at most 4096 characters"
+    )
+
+
 async def test_upload_duplicate_name_returns_409(client: AsyncClient) -> None:
     first = await upload_json(
         client, json.dumps([{"user_query": "q"}]), name="taken"

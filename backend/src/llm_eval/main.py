@@ -3,7 +3,7 @@
 import secrets
 import uuid
 from collections.abc import AsyncIterator, Sequence
-from typing import Annotated, Any
+from typing import Annotated
 
 from fastapi import (
     Depends,
@@ -36,9 +36,11 @@ from .ingestion import (
 from .models import Dataset, DatasetEntry
 from .repositories import DatasetEntryRepository, DatasetRepository
 from .schemas import (
+    MAX_DESCRIPTION_LENGTH,
     DatasetCreate,
     DatasetDetail,
     DatasetEntryRead,
+    DatasetEntryUpdate,
     DatasetUpdate,
 )
 
@@ -146,6 +148,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=400,
                 detail="dataset name must be at most 255 characters",
             )
+        if (
+            description is not None
+            and len(description) > MAX_DESCRIPTION_LENGTH
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "dataset description must be at most "
+                    f"{MAX_DESCRIPTION_LENGTH} characters"
+                ),
+            )
 
         datasets = DatasetRepository(session)
         if await datasets.get_by_name(dataset_name) is not None:
@@ -216,36 +229,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """Partially update a dataset.
 
         Only fields present in the payload are changed: ``name`` follows
-        the same rules as ingestion (non-empty, at most 255 characters,
-        unique — a collision returns 409) and may be omitted or sent as
-        null to keep the current name; ``description`` may be set to
-        null to clear it. Renaming to an existing name returns 409;
-        unknown dataset ids return 404.
+        the same rules as ingestion (stripped, non-empty, at most 255
+        characters, unique) and may be omitted or sent as null to keep
+        the current name; invalid names return 400 with the same error
+        shape as the upload endpoint. ``description`` may be set to
+        null to clear it and is capped at 4096 characters. Renaming to
+        an existing name returns 409; unknown dataset ids return 404.
         """
         datasets = DatasetRepository(session)
-        if await datasets.get(dataset_id) is None:
-            raise HTTPException(status_code=404, detail="dataset not found")
 
         changes = payload.model_dump(exclude_unset=True)
-        if "name" in changes:
-            if changes["name"] is None:
-                # An explicit null leaves the name unchanged.
-                changes.pop("name")
-            else:
-                name = changes["name"].strip()
-                if not name:
-                    raise HTTPException(
-                        status_code=422,
-                        detail="dataset name must be a non-empty string",
-                    )
-                existing = await datasets.get_by_name(name)
-                if existing is not None and existing.id != dataset_id:
-                    raise HTTPException(
-                        status_code=409,
-                        detail=f"a dataset named {name!r} already exists",
-                    )
-                changes["name"] = name
+        new_name: str | None = None
+        if changes.get("name") is not None:
+            new_name = changes["name"].strip()
+            if not new_name:
+                raise HTTPException(
+                    status_code=400,
+                    detail="dataset name must be a non-empty string",
+                )
+            if len(new_name) > 255:
+                raise HTTPException(
+                    status_code=400,
+                    detail="dataset name must be at most 255 characters",
+                )
+            changes["name"] = new_name
+        else:
+            # An explicit null leaves the name unchanged.
+            changes.pop("name", None)
 
+        # Collisions and missing datasets are both resolved through a
+        # single path: a duplicate rename surfaces as an IntegrityError
+        # from the unique constraint on datasets.name, and update()
+        # returns None for unknown ids.
         try:
             updated = await datasets.update(
                 dataset_id, DatasetUpdate(**changes)
@@ -254,7 +269,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await session.rollback()
             raise HTTPException(
                 status_code=409,
-                detail=f"a dataset named {changes.get('name')!r} already exists",
+                detail=f"a dataset named {new_name!r} already exists",
             ) from exc
         if updated is None:
             raise HTTPException(status_code=404, detail="dataset not found")
@@ -341,7 +356,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def update_dataset_entry(
         dataset_id: uuid.UUID,
         entry_id: uuid.UUID,
-        payload: dict[str, Any],
+        payload: DatasetEntryUpdate,
         session: AsyncSession = Depends(session_dependency),
     ) -> DatasetEntryRead:
         """Replace a dataset entry's content.
@@ -364,7 +379,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=404, detail="dataset entry not found"
             )
 
-        validation_errors, entry = validate_entry(payload, current.position)
+        validation_errors, entry = validate_entry(
+            payload.model_dump(exclude_unset=True), current.position
+        )
         if validation_errors:
             raise HTTPException(
                 status_code=422,
