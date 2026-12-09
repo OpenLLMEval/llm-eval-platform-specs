@@ -7,7 +7,11 @@ from sqlalchemy.exc import IntegrityError
 
 from llm_eval.models import DatasetEntry
 from llm_eval.repositories import DatasetEntryRepository, DatasetRepository
-from llm_eval.schemas import DatasetCreate, DatasetEntryCreate
+from llm_eval.schemas import (
+    DatasetCreate,
+    DatasetEntryCreate,
+    DatasetUpdate,
+)
 
 
 async def test_dataset_round_trip(session) -> None:
@@ -67,6 +71,44 @@ async def test_dataset_delete(session) -> None:
     assert await repo.delete(created.id) is True
     assert await repo.get(created.id) is None
     assert await repo.delete(created.id) is False
+
+
+async def test_dataset_update_changes_only_provided_fields(session) -> None:
+    repo = DatasetRepository(session)
+    created = await repo.create(
+        DatasetCreate(name="original", description="original description")
+    )
+
+    updated = await repo.update(
+        created.id, DatasetUpdate(name="renamed")
+    )
+    assert updated is not None
+    assert updated.name == "renamed"
+    # The description was not part of the payload, so it is kept.
+    assert updated.description == "original description"
+
+    cleared = await repo.update(
+        created.id, DatasetUpdate(description=None)
+    )
+    assert cleared is not None
+    # An explicitly-provided null clears the description.
+    assert cleared.description is None
+    assert cleared.name == "renamed"
+
+
+async def test_dataset_update_missing_returns_none(session) -> None:
+    repo = DatasetRepository(session)
+    assert await repo.update(uuid.uuid4(), DatasetUpdate(name="x")) is None
+
+
+async def test_dataset_update_duplicate_name_raises(session) -> None:
+    repo = DatasetRepository(session)
+    await repo.create(DatasetCreate(name="taken"))
+    other = await repo.create(DatasetCreate(name="other"))
+
+    with pytest.raises(IntegrityError):
+        await repo.update(other.id, DatasetUpdate(name="taken"))
+    await session.rollback()
 
 
 async def test_multi_entry_dataset_round_trip(session) -> None:
@@ -174,6 +216,82 @@ async def test_entry_for_missing_dataset_returns_none(session) -> None:
         )
         is None
     )
+
+
+async def test_entry_get_for_dataset_is_scoped(session) -> None:
+    datasets = DatasetRepository(session)
+    entries = DatasetEntryRepository(session)
+
+    owner = await datasets.create(DatasetCreate(name="owner"))
+    other = await datasets.create(DatasetCreate(name="other"))
+    created = await entries.create(owner.id, user_query="scoped query")
+    assert created is not None
+
+    assert await entries.get_for_dataset(owner.id, created.id) is not None
+    assert await entries.get_for_dataset(other.id, created.id) is None
+    assert (
+        await entries.get_for_dataset(owner.id, uuid.uuid4()) is None
+    )
+
+
+async def test_entry_update_replaces_fields_and_keeps_position(session) -> None:
+    datasets = DatasetRepository(session)
+    entries = DatasetEntryRepository(session)
+
+    dataset = await datasets.create(DatasetCreate(name="updatable"))
+    created = await entries.create(
+        dataset.id,
+        user_query="original query",
+        retrieved_context=["docs/original.md"],
+    )
+    assert created is not None
+
+    updated = await entries.update(
+        created.id,
+        DatasetEntryCreate(
+            user_query="replaced query",
+            expected_answer="replaced answer",
+        ),
+    )
+    assert updated is not None
+    assert updated.user_query == "replaced query"
+    assert updated.retrieved_context is None
+    assert updated.expected_answer == "replaced answer"
+    assert updated.position == created.position
+
+    fetched = await entries.get(created.id)
+    assert fetched is not None
+    assert fetched.user_query == "replaced query"
+
+
+async def test_entry_update_missing_returns_none(session) -> None:
+    entries = DatasetEntryRepository(session)
+
+    updated = await entries.update(
+        uuid.uuid4(), DatasetEntryCreate(user_query="missing")
+    )
+    assert updated is None
+
+
+async def test_entry_delete_for_dataset(session) -> None:
+    datasets = DatasetRepository(session)
+    entries = DatasetEntryRepository(session)
+
+    dataset = await datasets.create(DatasetCreate(name="deletable"))
+    first = await entries.create(dataset.id, user_query="first")
+    second = await entries.create(dataset.id, user_query="second")
+    assert first is not None
+    assert second is not None
+
+    assert await entries.delete_for_dataset(dataset.id, first.id) is True
+    assert await entries.get(first.id) is None
+    # Deleting twice reports the second attempt as a miss.
+    assert await entries.delete_for_dataset(dataset.id, first.id) is False
+
+    # The remaining entry keeps its position, so ordering is stable.
+    remaining = await entries.list_for_dataset(dataset.id)
+    assert [entry.user_query for entry in remaining] == ["second"]
+    assert remaining[0].position == second.position
 
 
 async def test_entries_pagination(session) -> None:

@@ -3,9 +3,10 @@
 FastAPI + SQLAlchemy (async) + Alembic backend for the LLM evaluation
 platform. This module currently provides the service scaffold, the
 golden-dataset persistence model (datasets and their entries), the
-repository (DAO) layer, and the dataset ingestion API (file upload
-with per-entry validation) used by downstream consumers (dataset
-CRUD APIs and the execution orchestrator).
+repository (DAO) layer, the dataset ingestion API (file upload
+with per-entry validation), and the dataset/entry CRUD management
+API used by downstream consumers (the execution orchestrator and
+results store).
 
 ## Requirements
 
@@ -95,13 +96,58 @@ and the offending field:
 }
 ```
 
-A dataset name that already exists returns `409`.
+A dataset name that already exists returns `409`. The optional
+`description` form field is capped at 4096 characters; longer
+descriptions are rejected with `400`.
+
+## Dataset and entry CRUD
+
+Stored datasets and their entries can be read, updated, and deleted
+through the management API. Creation happens through the ingestion
+endpoint above. All read endpoints return the entry contract fields
+documented below; datasets are represented with their entries.
+
+- `GET /datasets` — list datasets (ordered by creation time), with
+  their entries. Paginated with `limit` (default 100, max 1000) and
+  `offset` query parameters.
+- `GET /datasets/{id}` — return one dataset with its entries.
+  Unknown ids return `404`.
+- `PATCH /datasets/{id}` — partially update a dataset. Only fields
+  present in the JSON payload are changed: `name` follows the same
+  rules as ingestion (non-empty after stripping, at most 255
+  characters, unique) and may be omitted or sent as `null` to keep
+  the current name; invalid names return `400` with the same string
+  error shape as the upload endpoint. `description` may be set to
+  `null` to clear it and is capped at 4096 characters (longer values
+  return `422`). Renaming to an existing name returns `409`;
+  unknown ids return `404`.
+- `DELETE /datasets/{id}` — delete a dataset and all of its entries
+  (`204`). Unknown ids return `404`, and deleted datasets return
+  `404` on subsequent access.
+- `GET /datasets/{id}/entries` — list a dataset's entries in
+  insertion order, with the same `limit`/`offset` pagination.
+- `GET /datasets/{id}/entries/{entry_id}` — return one entry.
+  Returns `404` when the dataset or entry is unknown, or when the
+  entry belongs to a different dataset.
+- `PUT /datasets/{id}/entries/{entry_id}` — replace an entry's
+  content. The request body is a typed schema mirroring the entry
+  contract; the full entry payload is required and validated with the
+  same rules as ingestion; invalid payloads return `422` with the
+  same error shape as the upload endpoint (each error naming the
+  entry's position and the offending field). The entry's position
+  within the dataset is preserved.
+- `DELETE /datasets/{id}/entries/{entry_id}` — delete one entry
+  (`204`) while leaving the dataset and the remaining entries in
+  place. The positions of the remaining entries are left unchanged,
+  so dataset ordering stays stable. Unknown ids return `404`, and a
+  deleted entry returns `404` on subsequent access.
 
 ### Authentication
 
 Authentication fails closed. The service refuses to start unless
 `LLM_EVAL_API_KEY` is configured: mutating dataset endpoints
-(`POST /datasets/upload`) require that key in the `X-API-Key` header,
+(`POST /datasets/upload`, `PATCH`/`PUT`/`DELETE` on datasets and
+entries) require that key in the `X-API-Key` header,
 and requests without a matching key are rejected with `401`. Blank
 or whitespace-only keys are rejected as invalid configuration at
 startup.
