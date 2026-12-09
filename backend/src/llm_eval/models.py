@@ -53,6 +53,11 @@ class DatasetEntry(Base):
     """
 
     __tablename__ = "dataset_entries"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "dataset_id", "position", name="uq_dataset_entries_dataset_id_position"
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         sa.Uuid, primary_key=True, default=uuid.uuid4

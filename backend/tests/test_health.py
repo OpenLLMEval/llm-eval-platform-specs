@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 
 from llm_eval import db
+from llm_eval.config import Settings
 from llm_eval.main import create_app
 
 
@@ -47,6 +48,40 @@ def test_health_reports_unreachable_database() -> None:
             yield session
 
     app = app_with_session_override(override)
+    with TestClient(app) as client:
+        response = client.get("/health")
+
+    assert response.status_code == 503
+    body = response.json()
+    assert body["status"] == "degraded"
+    assert body["database"] == "unreachable"
+
+
+def test_create_app_binds_custom_settings_database(tmp_path) -> None:
+    # An app built with custom settings must use the custom database
+    # (here: a reachable SQLite file), not the globally configured one.
+    custom = Settings(
+        app_name="Custom instance",
+        database_url=f"sqlite+aiosqlite:///{tmp_path}/custom.db",
+    )
+    app = create_app(custom)
+
+    assert app.state.settings is custom
+    assert app.title == "Custom instance"
+
+    with TestClient(app) as client:
+        response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "database": "connected"}
+
+
+def test_create_app_reports_unreachable_custom_database(tmp_path) -> None:
+    custom = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path}/missing-dir/db.sqlite"
+    )
+    app = create_app(custom)
+
     with TestClient(app) as client:
         response = client.get("/health")
 

@@ -5,13 +5,16 @@ import uuid
 import pytest
 from sqlalchemy.exc import IntegrityError
 
+from llm_eval.models import DatasetEntry
 from llm_eval.repositories import DatasetEntryRepository, DatasetRepository
-from llm_eval.schemas import DatasetEntryCreate
+from llm_eval.schemas import DatasetCreate, DatasetEntryCreate
 
 
 async def test_dataset_round_trip(session) -> None:
     repo = DatasetRepository(session)
-    created = await repo.create("support-faq", description="Support FAQ golden set")
+    created = await repo.create(
+        DatasetCreate(name="support-faq", description="Support FAQ golden set")
+    )
 
     fetched = await repo.get(created.id)
     assert fetched is not None
@@ -29,8 +32,8 @@ async def test_dataset_get_missing_returns_none(session) -> None:
 
 async def test_dataset_get_by_name(session) -> None:
     repo = DatasetRepository(session)
-    await repo.create("dataset-a")
-    await repo.create("dataset-b")
+    await repo.create(DatasetCreate(name="dataset-a"))
+    await repo.create(DatasetCreate(name="dataset-b"))
 
     fetched = await repo.get_by_name("dataset-b")
     assert fetched is not None
@@ -40,15 +43,15 @@ async def test_dataset_get_by_name(session) -> None:
 
 async def test_dataset_names_must_be_unique(session) -> None:
     repo = DatasetRepository(session)
-    await repo.create("unique-name")
+    await repo.create(DatasetCreate(name="unique-name"))
     with pytest.raises(IntegrityError):
-        await repo.create("unique-name")
+        await repo.create(DatasetCreate(name="unique-name"))
 
 
 async def test_dataset_list_is_paginated(session) -> None:
     repo = DatasetRepository(session)
     for index in range(5):
-        await repo.create(f"dataset-{index}")
+        await repo.create(DatasetCreate(name=f"dataset-{index}"))
 
     page = await repo.list(limit=2, offset=0)
     assert [dataset.name for dataset in page] == ["dataset-0", "dataset-1"]
@@ -59,7 +62,7 @@ async def test_dataset_list_is_paginated(session) -> None:
 
 async def test_dataset_delete(session) -> None:
     repo = DatasetRepository(session)
-    created = await repo.create("to-delete")
+    created = await repo.create(DatasetCreate(name="to-delete"))
 
     assert await repo.delete(created.id) is True
     assert await repo.get(created.id) is None
@@ -70,7 +73,9 @@ async def test_multi_entry_dataset_round_trip(session) -> None:
     datasets = DatasetRepository(session)
     entries = DatasetEntryRepository(session)
 
-    dataset = await datasets.create("rag-eval", description="RAG evaluation set")
+    dataset = await datasets.create(
+        DatasetCreate(name="rag-eval", description="RAG evaluation set")
+    )
     created = await entries.create_many(
         dataset.id,
         [
@@ -127,7 +132,7 @@ async def test_entry_with_only_required_fields_persists(session) -> None:
     datasets = DatasetRepository(session)
     entries = DatasetEntryRepository(session)
 
-    dataset = await datasets.create("minimal")
+    dataset = await datasets.create(DatasetCreate(name="minimal"))
     created = await entries.create(dataset.id, user_query="Only a query")
 
     assert created is not None
@@ -143,7 +148,7 @@ async def test_entries_append_after_existing_positions(session) -> None:
     datasets = DatasetRepository(session)
     entries = DatasetEntryRepository(session)
 
-    dataset = await datasets.create("ordered")
+    dataset = await datasets.create(DatasetCreate(name="ordered"))
     await entries.create_many(
         dataset.id,
         [DatasetEntryCreate(user_query=f"q{i}") for i in range(3)],
@@ -175,7 +180,7 @@ async def test_entries_pagination(session) -> None:
     datasets = DatasetRepository(session)
     entries = DatasetEntryRepository(session)
 
-    dataset = await datasets.create("paged")
+    dataset = await datasets.create(DatasetCreate(name="paged"))
     await entries.create_many(
         dataset.id,
         [DatasetEntryCreate(user_query=f"q{i}") for i in range(5)],
@@ -185,11 +190,30 @@ async def test_entries_pagination(session) -> None:
     assert [entry.user_query for entry in page] == ["q3", "q4"]
 
 
+async def test_entry_positions_are_unique_per_dataset(session) -> None:
+    """The (dataset_id, position) pair is enforced unique by the schema."""
+    datasets = DatasetRepository(session)
+    entries = DatasetEntryRepository(session)
+
+    dataset = await datasets.create(DatasetCreate(name="unique-positions"))
+    created = await entries.create(dataset.id, user_query="first")
+    assert created is not None
+
+    duplicate = DatasetEntry(
+        dataset_id=dataset.id,
+        position=created.position,
+        user_query="duplicate position",
+    )
+    session.add(duplicate)
+    with pytest.raises(IntegrityError):
+        await session.commit()
+
+
 async def test_deleting_dataset_cascades_to_entries(session) -> None:
     datasets = DatasetRepository(session)
     entries = DatasetEntryRepository(session)
 
-    dataset = await datasets.create("cascade")
+    dataset = await datasets.create(DatasetCreate(name="cascade"))
     created = await entries.create(dataset.id, user_query="to be removed")
     assert created is not None
 

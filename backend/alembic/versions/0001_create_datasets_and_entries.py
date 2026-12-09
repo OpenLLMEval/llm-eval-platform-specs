@@ -62,6 +62,9 @@ def upgrade() -> None:
         ),
         sa.ForeignKeyConstraint(["dataset_id"], ["datasets.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint(
+            "dataset_id", "position", name="uq_dataset_entries_dataset_id_position"
+        ),
     )
     op.create_index(
         op.f("ix_dataset_entries_dataset_id"),
