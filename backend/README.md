@@ -2,9 +2,10 @@
 
 FastAPI + SQLAlchemy (async) + Alembic backend for the LLM evaluation
 platform. This module currently provides the service scaffold, the
-golden-dataset persistence model (datasets and their entries), and the
-repository (DAO) layer used by downstream consumers (dataset ingestion,
-CRUD APIs, and the execution orchestrator).
+golden-dataset persistence model (datasets and their entries), the
+repository (DAO) layer, and the dataset ingestion API (file upload
+with per-entry validation) used by downstream consumers (dataset
+CRUD APIs and the execution orchestrator).
 
 ## Requirements
 
@@ -31,6 +32,8 @@ honoured):
 | `LLM_EVAL_DATABASE_URL` | `postgresql+asyncpg://postgres:postgres@localhost:5432/llm_eval` | Database URL       |
 | `LLM_EVAL_APP_NAME`     | `LLM Evaluation Platform`                                        | Service name       |
 | `LLM_EVAL_DEBUG`        | `false`                                                          | Debug mode         |
+| `LLM_EVAL_API_KEY`      | *(none — required)*                                              | API key for mutating endpoints; must be non-blank when set |
+| `LLM_EVAL_ALLOW_UNAUTHENTICATED` | `false`                                               | Explicitly opt out of authentication (local development only) |
 
 ## Database migrations
 
@@ -60,6 +63,58 @@ Interactive API docs are served at `http://localhost:8000/docs`.
 "connected"}` when the database is reachable and `503` with a degraded
 payload otherwise.
 
+## Golden dataset ingestion
+
+`POST /datasets/upload` accepts a golden dataset file as a multipart
+upload (plus optional `name` and `description` form fields; `name`
+defaults to the uploaded file's stem). Two file formats are supported:
+
+- **JSON** — a top-level array of entry objects.
+- **CSV** — a header row followed by one row per entry. The JSON-typed
+  fields (`retrieved_context`, `evaluation_criteria`) hold JSON text in
+  their cells; empty cells are treated as absent fields.
+
+Each entry is validated against the entry contract
+(`user_query` required; `retrieved_context` must be a JSON array;
+`expected_answer` an optional string; `evaluation_criteria` a JSON
+object). Valid uploads persist every entry and return `201` with the
+created dataset and its entries. Unparseable files (bad JSON, missing
+CSV header, unknown extension) return `400`. Invalid entries return
+`422` with **every** invalid entry reported in one response, each error
+naming the entry position (0-based, matching the stored `position`)
+and the offending field:
+
+```json
+{
+  "detail": {
+    "message": "dataset entries failed validation",
+    "errors": [
+      {"entry": 1, "field": "user_query", "message": "required field is missing"}
+    ]
+  }
+}
+```
+
+A dataset name that already exists returns `409`.
+
+### Authentication
+
+Authentication fails closed. The service refuses to start unless
+`LLM_EVAL_API_KEY` is configured: mutating dataset endpoints
+(`POST /datasets/upload`) require that key in the `X-API-Key` header,
+and requests without a matching key are rejected with `401`. Blank
+or whitespace-only keys are rejected as invalid configuration at
+startup.
+
+To run without authentication (local development only), explicitly
+opt in with `LLM_EVAL_ALLOW_UNAUTHENTICATED=true`.
+
+### Upload limits
+
+To protect the service from oversized payloads, uploads are capped:
+files larger than 10 MiB are rejected with `413`, and dataset files
+with more than 10,000 entries are rejected with `400`.
+
 ## Running the tests
 
 ```bash
@@ -81,6 +136,7 @@ backend/
 ├── src/llm_eval/
 │   ├── config.py          # Environment-driven settings
 │   ├── db.py              # Async engine / session management
+│   ├── ingestion.py       # Dataset file parsing and entry validation
 │   ├── models.py          # Dataset and DatasetEntry ORM models
 │   ├── schemas.py         # Pydantic payload schemas
 │   ├── repositories.py    # Dataset / dataset entry DAO layer

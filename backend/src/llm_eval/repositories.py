@@ -24,6 +24,40 @@ class DatasetRepository:
         await self._session.refresh(record)
         return record
 
+    async def create_with_entries(
+        self,
+        dataset: DatasetCreate,
+        entries: Sequence[DatasetEntryCreate],
+    ) -> tuple[Dataset, list[DatasetEntry]]:
+        """Create a dataset and all of its entries in one transaction.
+
+        The dataset and its entries are committed atomically, so a
+        failure while inserting entries leaves no partially-populated
+        dataset row behind. A duplicate dataset name surfaces as
+        :class:`sqlalchemy.exc.IntegrityError` from the unique
+        constraint on ``datasets.name``; callers translate it into a
+        duplicate-name response. Entries get sequential ``position``
+        values starting at 0, as the dataset is new.
+        """
+        record = Dataset(**dataset.model_dump())
+        self._session.add(record)
+        await self._session.flush()  # assigns the dataset's primary key
+
+        entry_records = [
+            DatasetEntry(
+                dataset_id=record.id,
+                position=index,
+                **entry.model_dump(),
+            )
+            for index, entry in enumerate(entries)
+        ]
+        self._session.add_all(entry_records)
+        await self._session.commit()
+        await self._session.refresh(record)
+        for entry_record in entry_records:
+            await self._session.refresh(entry_record)
+        return record, entry_records
+
     async def get(self, dataset_id: uuid.UUID) -> Dataset | None:
         """Return the dataset with the given id, or None."""
         return await self._session.get(Dataset, dataset_id)

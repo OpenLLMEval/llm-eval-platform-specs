@@ -5,6 +5,14 @@ so no PostgreSQL instance is required. Production deployments use
 PostgreSQL through ``LLM_EVAL_DATABASE_URL``.
 """
 
+import os
+
+# The API-key configuration fails closed, so the suite runs under the
+# explicit local-development opt-out. Ambient LLM_EVAL_API_KEY values
+# are cleared to keep the default-settings fixtures hermetic.
+os.environ.pop("LLM_EVAL_API_KEY", None)
+os.environ.setdefault("LLM_EVAL_ALLOW_UNAUTHENTICATED", "true")
+
 from collections.abc import AsyncIterator
 
 import pytest
