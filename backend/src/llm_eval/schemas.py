@@ -26,6 +26,12 @@ class DatasetRead(BaseModel):
     updated_at: datetime
 
 
+class DatasetDetail(DatasetRead):
+    """A stored dataset together with its entries."""
+
+    entries: list[DatasetEntryRead]
+
+
 class DatasetEntryCreate(BaseModel):
     """Payload for creating a dataset entry.
 

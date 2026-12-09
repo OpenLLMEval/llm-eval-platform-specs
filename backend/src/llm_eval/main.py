@@ -2,7 +2,14 @@
 
 from collections.abc import AsyncIterator
 
-from fastapi import Depends, FastAPI
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    UploadFile,
+)
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
@@ -13,6 +20,13 @@ from sqlalchemy.ext.asyncio import (
 
 from .config import Settings, get_settings
 from .db import get_session
+from .ingestion import DatasetFileError, DatasetValidationError, load_entries
+from .repositories import DatasetEntryRepository, DatasetRepository
+from .schemas import (
+    DatasetCreate,
+    DatasetDetail,
+    DatasetEntryRead,
+)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -54,7 +68,94 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         return {"status": "ok", "database": "connected"}
 
+    @app.post(
+        "/datasets/upload",
+        tags=["datasets"],
+        status_code=201,
+        response_model=DatasetDetail,
+    )
+    async def upload_dataset(
+        file: UploadFile = File(
+            ..., description="Golden dataset file (.json or .csv)"
+        ),
+        name: str | None = Form(
+            None, description="Dataset name; defaults to the file's stem"
+        ),
+        description: str | None = Form(None),
+        session: AsyncSession = Depends(session_dependency),
+    ) -> DatasetDetail:
+        """Upload a golden dataset file, validating every entry.
+
+        The file is parsed (JSON array of entries or CSV with a
+        header row) and every entry is validated against the entry
+        schema. Invalid files are rejected with 400; invalid entries
+        are rejected with 422, reporting every invalid entry (field
+        and entry position) in a single response. Valid uploads
+        persist all entries.
+        """
+        content = await file.read()
+        try:
+            entries = load_entries(file.filename, content)
+        except DatasetFileError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except DatasetValidationError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": "dataset entries failed validation",
+                    "errors": exc.errors,
+                },
+            ) from exc
+
+        dataset_name = (name or "").strip() or _name_from_filename(file.filename)
+        if not dataset_name:
+            raise HTTPException(
+                status_code=400,
+                detail="dataset name is required (pass 'name' or use a named file)",
+            )
+        if len(dataset_name) > 255:
+            raise HTTPException(
+                status_code=400,
+                detail="dataset name must be at most 255 characters",
+            )
+
+        datasets = DatasetRepository(session)
+        if await datasets.get_by_name(dataset_name) is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"a dataset named {dataset_name!r} already exists",
+            )
+
+        dataset = await datasets.create(
+            DatasetCreate(name=dataset_name, description=description)
+        )
+        created = await DatasetEntryRepository(session).create_many(
+            dataset.id, entries
+        )
+        if created is None:  # pragma: no cover - the dataset was just created
+            raise HTTPException(
+                status_code=500,
+                detail="dataset could not be persisted",
+            )
+
+        return DatasetDetail(
+            id=dataset.id,
+            name=dataset.name,
+            description=dataset.description,
+            created_at=dataset.created_at,
+            updated_at=dataset.updated_at,
+            entries=[DatasetEntryRead.model_validate(entry) for entry in created],
+        )
+
     return app
+
+
+def _name_from_filename(filename: str | None) -> str:
+    """Derive a dataset name from an uploaded filename's stem."""
+    if not filename:
+        return ""
+    basename = filename.replace("\\", "/").rsplit("/", 1)[-1]
+    return basename.rsplit(".", 1)[0].strip() if "." in basename else basename.strip()
 
 
 app = create_app()
