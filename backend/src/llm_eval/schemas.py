@@ -14,6 +14,19 @@ class DatasetCreate(BaseModel):
     description: str | None = None
 
 
+class DatasetUpdate(BaseModel):
+    """Payload for partially updating a dataset.
+
+    Only fields present in the payload are changed. ``name`` may be
+    omitted (or sent as null) to keep the current name; ``description``
+    may be explicitly set to null to clear it. Names follow the same
+    rules as ingestion: non-empty and at most 255 characters.
+    """
+
+    name: str | None = Field(None, min_length=1, max_length=255)
+    description: str | None = None
+
+
 class DatasetRead(BaseModel):
     """Representation of a stored dataset."""
 

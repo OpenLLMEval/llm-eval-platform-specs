@@ -5,9 +5,10 @@ from collections.abc import Sequence
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from .models import Dataset, DatasetEntry
-from .schemas import DatasetCreate, DatasetEntryCreate
+from .schemas import DatasetCreate, DatasetEntryCreate, DatasetUpdate
 
 
 class DatasetRepository:
@@ -59,8 +60,17 @@ class DatasetRepository:
         return record, entry_records
 
     async def get(self, dataset_id: uuid.UUID) -> Dataset | None:
-        """Return the dataset with the given id, or None."""
-        return await self._session.get(Dataset, dataset_id)
+        """Return the dataset with the given id, or None.
+
+        The dataset's entries are eagerly loaded so async callers can
+        read them without triggering a lazy load.
+        """
+        result = await self._session.execute(
+            select(Dataset)
+            .where(Dataset.id == dataset_id)
+            .options(selectinload(Dataset.entries))
+        )
+        return result.scalar_one_or_none()
 
     async def get_by_name(self, name: str) -> Dataset | None:
         """Return the dataset with the given unique name, or None."""
@@ -72,14 +82,38 @@ class DatasetRepository:
     async def list(
         self, *, limit: int = 100, offset: int = 0
     ) -> Sequence[Dataset]:
-        """List datasets ordered by creation time, with pagination."""
+        """List datasets ordered by creation time, with pagination.
+
+        Each dataset's entries are eagerly loaded, ordered by position.
+        """
         result = await self._session.execute(
             select(Dataset)
+            .options(selectinload(Dataset.entries))
             .order_by(Dataset.created_at, Dataset.name)
             .limit(limit)
             .offset(offset)
         )
         return result.scalars().all()
+
+    async def update(
+        self, dataset_id: uuid.UUID, data: DatasetUpdate
+    ) -> Dataset | None:
+        """Apply a partial update to a dataset.
+
+        Only fields present in ``data`` are changed; a ``name`` that
+        collides with another dataset surfaces as
+        :class:`sqlalchemy.exc.IntegrityError` from the unique
+        constraint on ``datasets.name``. Returns None when the dataset
+        does not exist.
+        """
+        record = await self.get(dataset_id)
+        if record is None:
+            return None
+        for field, value in data.model_dump(exclude_unset=True).items():
+            setattr(record, field, value)
+        await self._session.commit()
+        await self._session.refresh(record)
+        return record
 
     async def delete(self, dataset_id: uuid.UUID) -> bool:
         """Delete the dataset with the given id.
@@ -161,6 +195,54 @@ class DatasetEntryRepository:
     async def get(self, entry_id: uuid.UUID) -> DatasetEntry | None:
         """Return the entry with the given id, or None."""
         return await self._session.get(DatasetEntry, entry_id)
+
+    async def get_for_dataset(
+        self, dataset_id: uuid.UUID, entry_id: uuid.UUID
+    ) -> DatasetEntry | None:
+        """Return the entry with the given id within the given dataset.
+
+        Returns None when the entry does not exist or belongs to a
+        different dataset.
+        """
+        result = await self._session.execute(
+            select(DatasetEntry).where(
+                DatasetEntry.dataset_id == dataset_id,
+                DatasetEntry.id == entry_id,
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def update(
+        self, entry_id: uuid.UUID, entry: DatasetEntryCreate
+    ) -> DatasetEntry | None:
+        """Replace an entry's content, keeping its position.
+
+        Returns None when the entry does not exist.
+        """
+        record = await self._session.get(DatasetEntry, entry_id)
+        if record is None:
+            return None
+        for field, value in entry.model_dump().items():
+            setattr(record, field, value)
+        await self._session.commit()
+        await self._session.refresh(record)
+        return record
+
+    async def delete_for_dataset(
+        self, dataset_id: uuid.UUID, entry_id: uuid.UUID
+    ) -> bool:
+        """Delete the entry with the given id from the given dataset.
+
+        Returns True when an entry was removed, False when it did not
+        exist in that dataset. Positions of the remaining entries are
+        left unchanged, so dataset ordering stays stable.
+        """
+        record = await self.get_for_dataset(dataset_id, entry_id)
+        if record is None:
+            return False
+        await self._session.delete(record)
+        await self._session.commit()
+        return True
 
     async def list_for_dataset(
         self, dataset_id: uuid.UUID, *, limit: int = 100, offset: int = 0

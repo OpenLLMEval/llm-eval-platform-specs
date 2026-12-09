@@ -1,8 +1,9 @@
 """FastAPI application entrypoint."""
 
 import secrets
-from collections.abc import AsyncIterator
-from typing import Annotated
+import uuid
+from collections.abc import AsyncIterator, Sequence
+from typing import Annotated, Any
 
 from fastapi import (
     Depends,
@@ -11,6 +12,7 @@ from fastapi import (
     Form,
     Header,
     HTTPException,
+    Query,
     Request,
     UploadFile,
 )
@@ -25,12 +27,19 @@ from sqlalchemy.ext.asyncio import (
 
 from .config import Settings, get_settings
 from .db import get_session
-from .ingestion import DatasetFileError, DatasetValidationError, load_entries
-from .repositories import DatasetRepository
+from .ingestion import (
+    DatasetFileError,
+    DatasetValidationError,
+    load_entries,
+    validate_entry,
+)
+from .models import Dataset, DatasetEntry
+from .repositories import DatasetEntryRepository, DatasetRepository
 from .schemas import (
     DatasetCreate,
     DatasetDetail,
     DatasetEntryRead,
+    DatasetUpdate,
 )
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
@@ -160,16 +169,261 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 detail=f"a dataset named {dataset_name!r} already exists",
             ) from exc
 
-        return DatasetDetail(
-            id=dataset.id,
-            name=dataset.name,
-            description=dataset.description,
-            created_at=dataset.created_at,
-            updated_at=dataset.updated_at,
-            entries=[DatasetEntryRead.model_validate(entry) for entry in created],
+        return _dataset_detail(dataset, created)
+
+    @app.get("/datasets", tags=["datasets"], response_model=list[DatasetDetail])
+    async def list_datasets(
+        limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        session: AsyncSession = Depends(session_dependency),
+    ) -> list[DatasetDetail]:
+        """List datasets ordered by creation time, with their entries.
+
+        Results are paginated with ``limit`` and ``offset`` query
+        parameters.
+        """
+        datasets = await DatasetRepository(session).list(
+            limit=limit, offset=offset
         )
+        return [DatasetDetail.model_validate(dataset) for dataset in datasets]
+
+    @app.get(
+        "/datasets/{dataset_id}",
+        tags=["datasets"],
+        response_model=DatasetDetail,
+    )
+    async def get_dataset(
+        dataset_id: uuid.UUID,
+        session: AsyncSession = Depends(session_dependency),
+    ) -> DatasetDetail:
+        """Return one dataset together with its entries."""
+        dataset = await DatasetRepository(session).get(dataset_id)
+        if dataset is None:
+            raise HTTPException(status_code=404, detail="dataset not found")
+        return DatasetDetail.model_validate(dataset)
+
+    @app.patch(
+        "/datasets/{dataset_id}",
+        tags=["datasets"],
+        response_model=DatasetDetail,
+        dependencies=[Depends(_require_api_key)],
+    )
+    async def update_dataset(
+        dataset_id: uuid.UUID,
+        payload: DatasetUpdate,
+        session: AsyncSession = Depends(session_dependency),
+    ) -> DatasetDetail:
+        """Partially update a dataset.
+
+        Only fields present in the payload are changed: ``name`` follows
+        the same rules as ingestion (non-empty, at most 255 characters,
+        unique — a collision returns 409) and may be omitted or sent as
+        null to keep the current name; ``description`` may be set to
+        null to clear it. Renaming to an existing name returns 409;
+        unknown dataset ids return 404.
+        """
+        datasets = DatasetRepository(session)
+        if await datasets.get(dataset_id) is None:
+            raise HTTPException(status_code=404, detail="dataset not found")
+
+        changes = payload.model_dump(exclude_unset=True)
+        if "name" in changes:
+            if changes["name"] is None:
+                # An explicit null leaves the name unchanged.
+                changes.pop("name")
+            else:
+                name = changes["name"].strip()
+                if not name:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="dataset name must be a non-empty string",
+                    )
+                existing = await datasets.get_by_name(name)
+                if existing is not None and existing.id != dataset_id:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"a dataset named {name!r} already exists",
+                    )
+                changes["name"] = name
+
+        try:
+            updated = await datasets.update(
+                dataset_id, DatasetUpdate(**changes)
+            )
+        except IntegrityError as exc:
+            await session.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail=f"a dataset named {changes.get('name')!r} already exists",
+            ) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="dataset not found")
+
+        entry_records = await DatasetEntryRepository(
+            session
+        ).list_for_dataset(dataset_id)
+        return _dataset_detail(updated, entry_records)
+
+    @app.delete(
+        "/datasets/{dataset_id}",
+        tags=["datasets"],
+        status_code=204,
+        response_model=None,
+        dependencies=[Depends(_require_api_key)],
+    )
+    async def delete_dataset(
+        dataset_id: uuid.UUID,
+        session: AsyncSession = Depends(session_dependency),
+    ) -> None:
+        """Delete a dataset and all of its entries.
+
+        Returns 204 on success; unknown dataset ids return 404, and a
+        deleted dataset returns 404 on subsequent access.
+        """
+        if not await DatasetRepository(session).delete(dataset_id):
+            raise HTTPException(status_code=404, detail="dataset not found")
+
+    @app.get(
+        "/datasets/{dataset_id}/entries",
+        tags=["entries"],
+        response_model=list[DatasetEntryRead],
+    )
+    async def list_dataset_entries(
+        dataset_id: uuid.UUID,
+        limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        session: AsyncSession = Depends(session_dependency),
+    ) -> list[DatasetEntryRead]:
+        """List the entries of a dataset in insertion order.
+
+        Results are paginated with ``limit`` and ``offset`` query
+        parameters. Unknown dataset ids return 404.
+        """
+        if await DatasetRepository(session).get(dataset_id) is None:
+            raise HTTPException(status_code=404, detail="dataset not found")
+        entries = await DatasetEntryRepository(session).list_for_dataset(
+            dataset_id, limit=limit, offset=offset
+        )
+        return [DatasetEntryRead.model_validate(entry) for entry in entries]
+
+    @app.get(
+        "/datasets/{dataset_id}/entries/{entry_id}",
+        tags=["entries"],
+        response_model=DatasetEntryRead,
+    )
+    async def get_dataset_entry(
+        dataset_id: uuid.UUID,
+        entry_id: uuid.UUID,
+        session: AsyncSession = Depends(session_dependency),
+    ) -> DatasetEntryRead:
+        """Return one entry of a dataset.
+
+        Returns 404 when the dataset or the entry is unknown, or when
+        the entry belongs to a different dataset.
+        """
+        if await DatasetRepository(session).get(dataset_id) is None:
+            raise HTTPException(status_code=404, detail="dataset not found")
+        entry = await DatasetEntryRepository(session).get_for_dataset(
+            dataset_id, entry_id
+        )
+        if entry is None:
+            raise HTTPException(
+                status_code=404, detail="dataset entry not found"
+            )
+        return DatasetEntryRead.model_validate(entry)
+
+    @app.put(
+        "/datasets/{dataset_id}/entries/{entry_id}",
+        tags=["entries"],
+        response_model=DatasetEntryRead,
+        dependencies=[Depends(_require_api_key)],
+    )
+    async def update_dataset_entry(
+        dataset_id: uuid.UUID,
+        entry_id: uuid.UUID,
+        payload: dict[str, Any],
+        session: AsyncSession = Depends(session_dependency),
+    ) -> DatasetEntryRead:
+        """Replace a dataset entry's content.
+
+        The full entry payload is required and validated with the same
+        rules as ingestion (``user_query`` required; ``retrieved_context``
+        a JSON array; ``expected_answer`` an optional string;
+        ``evaluation_criteria`` a JSON object). Invalid payloads return
+        422 with the same error shape as the upload endpoint, each
+        error naming the entry's position and the offending field. The
+        entry's position within the dataset is preserved. Returns 404
+        when the dataset or the entry is unknown.
+        """
+        if await DatasetRepository(session).get(dataset_id) is None:
+            raise HTTPException(status_code=404, detail="dataset not found")
+        entries = DatasetEntryRepository(session)
+        current = await entries.get_for_dataset(dataset_id, entry_id)
+        if current is None:
+            raise HTTPException(
+                status_code=404, detail="dataset entry not found"
+            )
+
+        validation_errors, entry = validate_entry(payload, current.position)
+        if validation_errors:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": "dataset entry failed validation",
+                    "errors": validation_errors,
+                },
+            )
+
+        updated = await entries.update(entry_id, entry)
+        if updated is None:
+            raise HTTPException(
+                status_code=404, detail="dataset entry not found"
+            )
+        return DatasetEntryRead.model_validate(updated)
+
+    @app.delete(
+        "/datasets/{dataset_id}/entries/{entry_id}",
+        tags=["entries"],
+        status_code=204,
+        response_model=None,
+        dependencies=[Depends(_require_api_key)],
+    )
+    async def delete_dataset_entry(
+        dataset_id: uuid.UUID,
+        entry_id: uuid.UUID,
+        session: AsyncSession = Depends(session_dependency),
+    ) -> None:
+        """Delete one entry from a dataset.
+
+        Returns 204 on success; unknown dataset or entry ids return
+        404, and a deleted entry returns 404 on subsequent access. The
+        positions of the remaining entries are left unchanged, so
+        dataset ordering stays stable.
+        """
+        if await DatasetRepository(session).get(dataset_id) is None:
+            raise HTTPException(status_code=404, detail="dataset not found")
+        if not await DatasetEntryRepository(session).delete_for_dataset(
+            dataset_id, entry_id
+        ):
+            raise HTTPException(
+                status_code=404, detail="dataset entry not found"
+            )
 
     return app
+
+
+def _dataset_detail(
+    dataset: Dataset, entries: Sequence[DatasetEntry]
+) -> DatasetDetail:
+    """Build the detailed dataset representation from explicit records."""
+    return DatasetDetail(
+        id=dataset.id,
+        name=dataset.name,
+        description=dataset.description,
+        created_at=dataset.created_at,
+        updated_at=dataset.updated_at,
+        entries=[DatasetEntryRead.model_validate(entry) for entry in entries],
+    )
 
 
 def _name_from_filename(filename: str | None) -> str:

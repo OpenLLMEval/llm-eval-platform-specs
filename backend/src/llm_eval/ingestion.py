@@ -76,7 +76,7 @@ def load_entries(
     errors: list[dict[str, Any]] = []
     entries: list[DatasetEntryCreate] = []
     for position, raw in enumerate(raw_entries):
-        entry_errors, entry = _validate_entry(raw, position)
+        entry_errors, entry = validate_entry(raw, position)
         errors.extend(entry_errors)
         if entry is not None:
             entries.append(entry)
@@ -160,11 +160,13 @@ SUPPORTED_EXTENSIONS = tuple(_EXTENSION_PARSERS)
 """File extensions accepted for dataset uploads."""
 
 
-def _validate_entry(
+def validate_entry(
     raw: Any, position: int
 ) -> tuple[list[dict[str, Any]], DatasetEntryCreate | None]:
-    """Validate one raw entry.
+    """Validate one raw entry value against the entry contract.
 
+    Shared by dataset ingestion and the dataset entry update endpoint,
+    so updates are validated with exactly the same rules as uploads.
     Returns the entry's errors (possibly several) and the validated
     entry, or None when the entry is invalid.
     """
