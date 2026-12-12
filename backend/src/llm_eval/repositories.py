@@ -1,4 +1,4 @@
-"""Repository (DAO) layer for datasets and dataset entries."""
+"""Repository (DAO) layer for datasets, dataset entries, and execution runs."""
 
 import uuid
 from collections.abc import Sequence
@@ -7,8 +7,14 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from .models import Dataset, DatasetEntry
-from .schemas import DatasetCreate, DatasetEntryCreate, DatasetUpdate
+from .models import Dataset, DatasetEntry, ExecutionResult, ExecutionRun
+from .schemas import (
+    DatasetCreate,
+    DatasetEntryCreate,
+    DatasetUpdate,
+    ExecutionResultCreate,
+    ExecutionRunCreate,
+)
 
 
 class DatasetRepository:
@@ -265,3 +271,68 @@ class DatasetEntryRepository:
         )
         current = result.scalar_one_or_none()
         return 0 if current is None else current + 1
+
+
+class ExecutionRunRepository:
+    """Create, fetch, and query recorded execution runs."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def create_with_results(
+        self,
+        run: ExecutionRunCreate,
+        results: Sequence[ExecutionResultCreate],
+    ) -> tuple[ExecutionRun, list[ExecutionResult]]:
+        """Create a run and all of its captured results in one transaction.
+
+        The run and its per-entry captures are committed atomically, so
+        a recorded run is always complete: there is never a partially
+        recorded execution in the store. Results get sequential
+        ``position`` values matching their dataset entry positions.
+        """
+        run_record = ExecutionRun(**run.model_dump())
+        self._session.add(run_record)
+        await self._session.flush()  # assigns the run's primary key
+
+        result_records = [
+            ExecutionResult(run_id=run_record.id, **result.model_dump())
+            for result in results
+        ]
+        self._session.add_all(result_records)
+        await self._session.commit()
+        await self._session.refresh(run_record)
+        for result_record in result_records:
+            await self._session.refresh(result_record)
+        return run_record, result_records
+
+    async def get(self, run_id: uuid.UUID) -> ExecutionRun | None:
+        """Return the execution run with the given id, or None.
+
+        The run's captured results are eagerly loaded (ordered by
+        position) so async callers can read them without triggering a
+        lazy load.
+        """
+        result = await self._session.execute(
+            select(ExecutionRun)
+            .where(ExecutionRun.id == run_id)
+            .options(selectinload(ExecutionRun.results))
+        )
+        return result.scalar_one_or_none()
+
+    async def list(
+        self, *, limit: int = 100, offset: int = 0
+    ) -> Sequence[ExecutionRun]:
+        """List execution runs ordered by creation time, with pagination.
+
+        Each run's captured results are eagerly loaded, ordered by
+        position.
+        """
+        result = await self._session.execute(
+            select(ExecutionRun)
+            .options(selectinload(ExecutionRun.results))
+            .order_by(ExecutionRun.created_at, ExecutionRun.id)
+            .limit(limit)
+            .offset(offset)
+        )
+        return result.scalars().all()

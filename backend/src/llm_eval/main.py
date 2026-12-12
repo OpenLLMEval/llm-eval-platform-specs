@@ -25,6 +25,11 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from .adapters import (
+    UnknownAdapterError,
+    available_adapters,
+    get_adapter,
+)
 from .config import Settings, get_settings
 from .db import get_session
 from .ingestion import (
@@ -33,8 +38,13 @@ from .ingestion import (
     load_entries,
     validate_entry,
 )
-from .models import Dataset, DatasetEntry
-from .repositories import DatasetEntryRepository, DatasetRepository
+from .models import Dataset, DatasetEntry, ExecutionResult, ExecutionRun
+from .orchestrator import ExecutionOrchestrator
+from .repositories import (
+    DatasetEntryRepository,
+    DatasetRepository,
+    ExecutionRunRepository,
+)
 from .schemas import (
     MAX_DESCRIPTION_LENGTH,
     DatasetCreate,
@@ -42,6 +52,9 @@ from .schemas import (
     DatasetEntryRead,
     DatasetEntryUpdate,
     DatasetUpdate,
+    ExecutionRunDetail,
+    ExecutionRunRequest,
+    ExecutionResultRead,
 )
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
@@ -426,6 +439,90 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=404, detail="dataset entry not found"
             )
 
+    @app.post(
+        "/execution-runs",
+        tags=["execution"],
+        status_code=201,
+        response_model=ExecutionRunDetail,
+        dependencies=[Depends(_require_api_key)],
+    )
+    async def create_execution_run(
+        payload: ExecutionRunRequest,
+        session: AsyncSession = Depends(session_dependency),
+    ) -> ExecutionRunDetail:
+        """Execute a stored golden dataset with a configured adapter.
+
+        The named adapter (see ``GET /execution-runs/adapters`` for the
+        registry) runs over every entry of the dataset, and a complete
+        execution run is recorded: the dataset, the adapter and its
+        configuration, the run timestamp, and one capture per entry
+        (prompt sent, response received, latency, and token usage when
+        the adapter reports it). A failing invocation is recorded as a
+        capture with the error message instead of a response; unknown
+        adapters return 400 and unknown datasets return 404. Requires
+        the configured API key in the ``X-API-Key`` header (unless
+        unauthenticated access was explicitly opted into at startup).
+        """
+        try:
+            adapter = get_adapter(payload.adapter)
+        except UnknownAdapterError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        run = await ExecutionOrchestrator(session).run(
+            payload.dataset_id, adapter, payload.adapter_config
+        )
+        if run is None:
+            raise HTTPException(status_code=404, detail="dataset not found")
+        return _execution_run_detail(*run)
+
+    @app.get(
+        "/execution-runs/adapters",
+        tags=["execution"],
+        response_model=list[str],
+    )
+    async def list_adapters() -> list[str]:
+        """List the names of the registered execution adapters."""
+        return available_adapters()
+
+    @app.get(
+        "/execution-runs",
+        tags=["execution"],
+        response_model=list[ExecutionRunDetail],
+    )
+    async def list_execution_runs(
+        limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        session: AsyncSession = Depends(session_dependency),
+    ) -> list[ExecutionRunDetail]:
+        """List recorded execution runs, with their captured results.
+
+        Runs are ordered by creation time and paginated with
+        ``limit`` and ``offset`` query parameters.
+        """
+        runs = await ExecutionRunRepository(session).list(
+            limit=limit, offset=offset
+        )
+        return [
+            _execution_run_detail(run, list(run.results)) for run in runs
+        ]
+
+    @app.get(
+        "/execution-runs/{run_id}",
+        tags=["execution"],
+        response_model=ExecutionRunDetail,
+    )
+    async def get_execution_run(
+        run_id: uuid.UUID,
+        session: AsyncSession = Depends(session_dependency),
+    ) -> ExecutionRunDetail:
+        """Return one recorded execution run with its captured results."""
+        run = await ExecutionRunRepository(session).get(run_id)
+        if run is None:
+            raise HTTPException(
+                status_code=404, detail="execution run not found"
+            )
+        return _execution_run_detail(run, list(run.results))
+
     return app
 
 
@@ -440,6 +537,22 @@ def _dataset_detail(
         created_at=dataset.created_at,
         updated_at=dataset.updated_at,
         entries=[DatasetEntryRead.model_validate(entry) for entry in entries],
+    )
+
+
+def _execution_run_detail(
+    run: ExecutionRun, results: Sequence[ExecutionResult]
+) -> ExecutionRunDetail:
+    """Build the detailed execution-run representation from records."""
+    return ExecutionRunDetail(
+        id=run.id,
+        dataset_id=run.dataset_id,
+        dataset_name=run.dataset_name,
+        adapter_name=run.adapter_name,
+        adapter_config=run.adapter_config,
+        created_at=run.created_at,
+        updated_at=run.updated_at,
+        results=[ExecutionResultRead.model_validate(result) for result in results],
     )
 
 

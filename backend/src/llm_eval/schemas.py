@@ -1,4 +1,4 @@
-"""Pydantic schemas for dataset and dataset entry payloads."""
+"""Pydantic schemas for dataset, entry, and execution run payloads."""
 
 import uuid
 from datetime import datetime
@@ -95,3 +95,74 @@ class DatasetEntryRead(BaseModel):
     evaluation_criteria: dict[str, Any] | None
     created_at: datetime
     updated_at: datetime
+
+
+class ExecutionRunCreate(BaseModel):
+    """Payload for creating an execution run record."""
+
+    dataset_id: uuid.UUID
+    dataset_name: str = Field(min_length=1)
+    adapter_name: str = Field(min_length=1)
+    adapter_config: dict[str, Any] | None = None
+
+
+class ExecutionResultCreate(BaseModel):
+    """Payload for one captured entry of an execution run."""
+
+    position: int = Field(ge=0)
+    entry_id: uuid.UUID
+    prompt: str = Field(min_length=1)
+    response: str | None = None
+    error: str | None = None
+    latency_ms: float = Field(ge=0)
+    prompt_tokens: int | None = Field(default=None, ge=0)
+    completion_tokens: int | None = Field(default=None, ge=0)
+    adapter_metadata: dict[str, Any] | None = None
+
+
+class ExecutionRunRequest(BaseModel):
+    """Request to execute a stored dataset with a configured adapter."""
+
+    dataset_id: uuid.UUID
+    adapter: str = Field(min_length=1)
+    adapter_config: dict[str, Any] | None = None
+
+
+class ExecutionResultRead(BaseModel):
+    """Representation of one captured entry of an execution run."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    run_id: uuid.UUID
+    position: int
+    entry_id: uuid.UUID
+    prompt: str
+    response: str | None
+    error: str | None
+    latency_ms: float
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    adapter_metadata: dict[str, Any] | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ExecutionRunRead(BaseModel):
+    """Summary representation of a stored execution run."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    dataset_id: uuid.UUID
+    dataset_name: str
+    adapter_name: str
+    adapter_config: dict[str, Any] | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ExecutionRunDetail(ExecutionRunRead):
+    """A stored execution run together with its captured results."""
+
+    results: list[ExecutionResultRead]

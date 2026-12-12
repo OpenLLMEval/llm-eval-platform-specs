@@ -4,9 +4,11 @@ FastAPI + SQLAlchemy (async) + Alembic backend for the LLM evaluation
 platform. This module currently provides the service scaffold, the
 golden-dataset persistence model (datasets and their entries), the
 repository (DAO) layer, the dataset ingestion API (file upload
-with per-entry validation), and the dataset/entry CRUD management
-API used by downstream consumers (the execution orchestrator and
-results store).
+with per-entry validation), the dataset/entry CRUD management
+API, and the execution stage: a pluggable adapter interface, the
+evaluation orchestrator that runs an adapter over a stored dataset,
+and recorded execution runs consumed by downstream stages (the
+metrics engine and results store).
 
 ## Requirements
 
@@ -161,6 +163,43 @@ To protect the service from oversized payloads, uploads are capped:
 files larger than 10 MiB are rejected with `413`, and dataset files
 with more than 10,000 entries are rejected with `400`.
 
+## Execution: adapters and the orchestrator
+
+Executing the application under test is decoupled from the dataset
+store through a **pluggable execution adapter** interface. An adapter
+knows how to invoke the target LLM application for a single dataset
+entry and report the exact prompt sent, the response received, and
+execution metadata. The orchestration layer runs a configured adapter
+over every entry of a stored golden dataset and records a **complete
+execution run** — which dataset, which adapter and configuration, the
+run timestamp, and one capture per entry (prompt, response, latency
+in milliseconds, and token usage when the adapter reports it). An
+adapter invocation that fails is recorded as a capture carrying the
+error message, so a recorded run is always complete.
+
+The platform ships a deterministic **stub adapter** (registered as
+`stub`), which makes the full pipeline testable without a live LLM
+provider. Adding a new adapter requires no changes to the
+orchestrator: implement the `ExecutionAdapter` interface, give the
+instance a unique `name`, and register it in
+`llm_eval.adapters._BUILTIN_ADAPTERS`.
+
+### Execution API
+
+- `GET /execution-runs/adapters` — list the names of the registered
+  execution adapters.
+- `POST /execution-runs` — execute a stored dataset with a configured
+  adapter. The request body carries `dataset_id`, `adapter` (a
+  registered adapter name), and an optional adapter-specific
+  `adapter_config` mapping (for the stub adapter, `response_prefix`).
+  The response is the recorded run with all of its per-entry
+  captures. Unknown adapters return `400`; unknown datasets return
+  `404`. Requires the `X-API-Key` header.
+- `GET /execution-runs` — list recorded runs (with their captures),
+  paginated with `limit` and `offset`.
+- `GET /execution-runs/{id}` — return one recorded run with its
+  captures. Unknown ids return `404`.
+
 ## Running the tests
 
 ```bash
@@ -182,11 +221,13 @@ backend/
 ├── src/llm_eval/
 │   ├── config.py          # Environment-driven settings
 │   ├── db.py              # Async engine / session management
+│   ├── adapters.py        # Pluggable execution adapters (stub adapter)
 │   ├── ingestion.py       # Dataset file parsing and entry validation
-│   ├── models.py          # Dataset and DatasetEntry ORM models
+│   ├── models.py          # Dataset, entry, and execution-run ORM models
 │   ├── schemas.py         # Pydantic payload schemas
-│   ├── repositories.py    # Dataset / dataset entry DAO layer
-│   └── main.py            # FastAPI app factory and /health
+│   ├── repositories.py    # Dataset / entry / execution-run DAO layer
+│   ├── orchestrator.py    # Executes a dataset via an adapter, records the run
+│   └── main.py            # FastAPI app factory and endpoints
 └── tests/
 ```
 
