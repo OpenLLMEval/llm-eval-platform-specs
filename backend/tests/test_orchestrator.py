@@ -7,9 +7,10 @@ from llm_eval.adapters import (
     AdapterRequest,
     AdapterResponse,
     ExecutionAdapter,
+    REDACTED_CONFIG_VALUE,
     get_adapter,
 )
-from llm_eval.orchestrator import ExecutionOrchestrator
+from llm_eval.orchestrator import ADAPTER_FAILURE_MARKER, ExecutionOrchestrator
 from llm_eval.repositories import DatasetRepository, ExecutionRunRepository
 from llm_eval.schemas import DatasetCreate, DatasetEntryCreate
 
@@ -149,8 +150,76 @@ async def test_adapter_failure_is_recorded_not_raised(session) -> None:
     # The run stays complete: every entry is captured, with the error.
     assert len(results) == 2
     assert all(result.response is None for result in results)
-    assert all(result.error == "provider unavailable" for result in results)
+    assert all(result.prompt is None for result in results)
+    assert all(result.error == ADAPTER_FAILURE_MARKER for result in results)
     assert all(result.latency_ms >= 0 for result in results)
+
+
+async def test_recorded_adapter_config_redacts_non_recordable_values(
+    session,
+) -> None:
+    """Only keys the adapter declares safe are recorded verbatim."""
+    dataset_id = await seed_dataset(
+        session, "redact-dataset", [{"user_query": "q"}]
+    )
+
+    run_pair = await ExecutionOrchestrator(session).run(
+        dataset_id,
+        get_adapter("stub"),
+        {"response_prefix": "golden-echo", "api_key": "s3cret"},
+    )
+    assert run_pair is not None
+    run, results = run_pair
+
+    assert run.adapter_config == {
+        "response_prefix": "golden-echo",
+        "api_key": REDACTED_CONFIG_VALUE,
+    }
+    # The redaction only affects the recorded run; execution itself
+    # still received the caller-supplied configuration.
+    assert results[0].response == "golden-echo: q"
+
+
+async def test_third_party_adapter_config_defaults_to_redacted(
+    session,
+) -> None:
+    """Adapters that declare no recordable keys record no raw values."""
+    dataset_id = await seed_dataset(
+        session, "extra-secret", [{"user_query": "q"}]
+    )
+
+    run_pair = await ExecutionOrchestrator(session).run(
+        dataset_id,
+        ExtraAdapter(),
+        {"endpoint": "http://internal.invalid:8080", "token": "abc"},
+    )
+    assert run_pair is not None
+    run, _ = run_pair
+
+    assert run.adapter_config == {
+        "endpoint": REDACTED_CONFIG_VALUE,
+        "token": REDACTED_CONFIG_VALUE,
+    }
+
+
+async def test_recorded_run_survives_dataset_deletion(session) -> None:
+    """Recorded runs are evaluation history: deleting the dataset
+    they ran over leaves them readable."""
+    dataset_id = await seed_dataset(
+        session, "to-delete", [{"user_query": "q"}]
+    )
+    run_pair = await ExecutionOrchestrator(session).run(
+        dataset_id, ExtraAdapter()
+    )
+    assert run_pair is not None
+    run, _ = run_pair
+
+    assert await DatasetRepository(session).delete(dataset_id) is True
+
+    stored = await ExecutionRunRepository(session).get(run.id)
+    assert stored is not None
+    assert stored.dataset_name == "to-delete"
+    assert stored.results[0].prompt == "built by ExtraAdapter: q"
 
 
 async def test_run_over_empty_dataset_records_empty_run(session) -> None:

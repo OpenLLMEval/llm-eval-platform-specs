@@ -15,12 +15,16 @@ runs) testable without a live LLM provider.
 """
 
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, ClassVar
 
 from pydantic import BaseModel, Field
 
 STUB_ADAPTER_NAME = "stub"
 """Registry name of the deterministic adapter shipped with the platform."""
+
+REDACTED_CONFIG_VALUE = "<redacted>"
+"""Value stored in place of configuration values that the adapter does
+not declare safe to record (see :func:`recordable_config`)."""
 
 
 class AdapterRequest(BaseModel):
@@ -84,9 +88,17 @@ class ExecutionAdapter(ABC):
     dataset entry at a time. ``config`` is an adapter-specific mapping
     supplied by the caller (e.g. model name, endpoint URL, generation
     parameters); adapters apply their own defaults for absent keys.
+
+    Configuration may carry provider credentials, so only keys listed
+    in ``recordable_config_keys`` are recorded on execution runs —
+    other values are redacted before persistence
+    (:func:`recordable_config`).
     """
 
     name: str
+
+    recordable_config_keys: ClassVar[tuple[str, ...]] = ()
+    """Configuration keys whose values are safe to record on a run."""
 
     @abstractmethod
     async def execute(
@@ -95,6 +107,16 @@ class ExecutionAdapter(ABC):
         config: dict[str, Any] | None = None,
     ) -> AdapterResponse:
         """Invoke the application for one dataset entry."""
+
+    def validate_config(self, config: dict[str, Any] | None) -> None:
+        """Validate caller-supplied adapter configuration.
+
+        Implementations raise :class:`ValueError` for invalid
+        configuration so callers can reject it *before* executing (the
+        HTTP API maps the error to a ``400`` response instead of
+        recording a run full of error captures). The default accepts
+        every configuration; adapters that validate override this.
+        """
 
 
 class StubAdapter(ExecutionAdapter):
@@ -112,6 +134,8 @@ class StubAdapter(ExecutionAdapter):
 
     name = STUB_ADAPTER_NAME
 
+    recordable_config_keys = ("response_prefix",)
+
     DEFAULT_RESPONSE_PREFIX = "stub-response"
 
     def execute_config(
@@ -124,6 +148,10 @@ class StubAdapter(ExecutionAdapter):
             raise ValueError("response_prefix must be a string")
         cfg["response_prefix"] = prefix
         return cfg
+
+    def validate_config(self, config: dict[str, Any] | None) -> None:
+        """Reject stub configuration the adapter cannot execute."""
+        self.execute_config(config)
 
     def build_prompt(self, request: AdapterRequest) -> str:
         """Render the entry into the stub prompt format (stable order)."""
@@ -153,6 +181,28 @@ class StubAdapter(ExecutionAdapter):
 
 
 _BUILTIN_ADAPTERS: tuple[ExecutionAdapter, ...] = (StubAdapter(),)
+
+
+def recordable_config(
+    adapter: ExecutionAdapter, config: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """Return the adapter configuration that is safe to record.
+
+    Adapter configuration is a free-form, adapter-specific mapping —
+    for a future live-provider adapter it may include endpoint URLs
+    or provider credentials. Only keys the adapter declares in
+    ``recordable_config_keys`` are recorded verbatim; every other
+    value is replaced with :data:`REDACTED_CONFIG_VALUE`, so recorded
+    runs — at rest and in API responses — never retain values the
+    adapter did not explicitly declare safe.
+    """
+    if config is None:
+        return None
+    recordable = set(adapter.recordable_config_keys)
+    return {
+        key: value if key in recordable else REDACTED_CONFIG_VALUE
+        for key, value in config.items()
+    }
 
 
 def get_adapter(name: str) -> ExecutionAdapter:

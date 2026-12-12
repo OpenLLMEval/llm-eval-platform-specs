@@ -35,7 +35,7 @@ honoured):
 | `LLM_EVAL_DATABASE_URL` | `postgresql+asyncpg://postgres:postgres@localhost:5432/llm_eval` | Database URL       |
 | `LLM_EVAL_APP_NAME`     | `LLM Evaluation Platform`                                        | Service name       |
 | `LLM_EVAL_DEBUG`        | `false`                                                          | Debug mode         |
-| `LLM_EVAL_API_KEY`      | *(none — required)*                                              | API key for mutating endpoints; must be non-blank when set |
+| `LLM_EVAL_API_KEY`      | *(none — required)*                                              | API key for protected endpoints (all mutating endpoints and the execution-run reads); must be non-blank when set |
 | `LLM_EVAL_ALLOW_UNAUTHENTICATED` | `false`                                               | Explicitly opt out of authentication (local development only) |
 
 ## Database migrations
@@ -149,7 +149,10 @@ documented below; datasets are represented with their entries.
 Authentication fails closed. The service refuses to start unless
 `LLM_EVAL_API_KEY` is configured: mutating dataset endpoints
 (`POST /datasets/upload`, `PATCH`/`PUT`/`DELETE` on datasets and
-entries) require that key in the `X-API-Key` header,
+entries), `POST /execution-runs`, and the execution-run read
+endpoints (`GET /execution-runs`, `GET /execution-runs/{id}`) —
+which expose captured prompts, responses, and adapter
+configuration — require that key in the `X-API-Key` header,
 and requests without a matching key are rejected with `401`. Blank
 or whitespace-only keys are rejected as invalid configuration at
 startup.
@@ -174,8 +177,15 @@ over every entry of a stored golden dataset and records a **complete
 execution run** — which dataset, which adapter and configuration, the
 run timestamp, and one capture per entry (prompt, response, latency
 in milliseconds, and token usage when the adapter reports it). An
-adapter invocation that fails is recorded as a capture carrying the
-error message, so a recorded run is always complete.
+adapter invocation that fails is recorded as a capture carrying a
+generic error marker (the detailed message goes to the service log),
+so a recorded run is always complete.
+
+Adapter configuration is adapter-specific and may carry provider
+credentials, so before a run is recorded every configuration value
+outside the keys the adapter declares safe (`StubAdapter`:
+`response_prefix`) is redacted to `<redacted>` — both at rest and in
+API responses.
 
 The platform ships a deterministic **stub adapter** (registered as
 `stub`), which makes the full pipeline testable without a live LLM
@@ -193,12 +203,17 @@ instance a unique `name`, and register it in
   registered adapter name), and an optional adapter-specific
   `adapter_config` mapping (for the stub adapter, `response_prefix`).
   The response is the recorded run with all of its per-entry
-  captures. Unknown adapters return `400`; unknown datasets return
-  `404`. Requires the `X-API-Key` header.
+  captures. Unknown adapters return `400`; invalid adapter
+  configuration returns `400`; unknown datasets return `404`.
+  Requires the `X-API-Key` header.
 - `GET /execution-runs` — list recorded runs (with their captures),
-  paginated with `limit` and `offset`.
+  paginated with `limit` and `offset`. Requires the `X-API-Key`
+  header.
 - `GET /execution-runs/{id}` — return one recorded run with its
-  captures. Unknown ids return `404`.
+  captures. Unknown ids return `404`. Recorded runs are evaluation
+  history: they stay readable even after the dataset they reference
+  is deleted (the dataset is identified by its id and the name
+  snapshot recorded on the run). Requires the `X-API-Key` header.
 
 ## Running the tests
 

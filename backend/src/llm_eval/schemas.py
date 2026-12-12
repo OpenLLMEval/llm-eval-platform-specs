@@ -111,7 +111,7 @@ class ExecutionResultCreate(BaseModel):
 
     position: int = Field(ge=0)
     entry_id: uuid.UUID
-    prompt: str = Field(min_length=1)
+    prompt: str | None = Field(None, min_length=1)
     response: str | None = None
     error: str | None = None
     latency_ms: float = Field(ge=0)
@@ -129,7 +129,11 @@ class ExecutionRunRequest(BaseModel):
 
 
 class ExecutionResultRead(BaseModel):
-    """Representation of one captured entry of an execution run."""
+    """Representation of one captured entry of an execution run.
+
+    ``prompt`` is the exact prompt the adapter sent, or ``None`` when
+    the invocation failed before a prompt was sent.
+    """
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -137,7 +141,7 @@ class ExecutionResultRead(BaseModel):
     run_id: uuid.UUID
     position: int
     entry_id: uuid.UUID
-    prompt: str
+    prompt: str | None
     response: str | None
     error: str | None
     latency_ms: float

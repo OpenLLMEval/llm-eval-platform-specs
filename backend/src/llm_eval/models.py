@@ -94,8 +94,11 @@ class ExecutionRun(Base):
 
     The run records what was executed and how: the dataset (id plus a
     name snapshot, so the run stays readable even if the dataset is
-    later renamed), the adapter name and the adapter configuration,
-    and the run timestamp. The per-entry captures live in
+    later renamed — or deleted: the id deliberately carries no
+    foreign key, mirroring :class:`ExecutionResult` ``entry_id`, so
+    recorded evaluation history survives dataset deletion), the
+    adapter name and the (redacted) adapter configuration, and the
+    run timestamp. The per-entry captures live in
     :class:`ExecutionResult`.
     """
 
@@ -105,9 +108,7 @@ class ExecutionRun(Base):
         sa.Uuid, primary_key=True, default=uuid.uuid4
     )
     dataset_id: Mapped[uuid.UUID] = mapped_column(
-        sa.ForeignKey("datasets.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
+        sa.Uuid, nullable=False, index=True
     )
     dataset_name: Mapped[str] = mapped_column(sa.Text, nullable=False)
     adapter_name: Mapped[str] = mapped_column(sa.Text, nullable=False)
@@ -135,9 +136,11 @@ class ExecutionResult(Base):
     """The captured prompt, response, and metadata for one entry.
 
     A result belongs to one execution run and mirrors its dataset
-    entry's position. ``prompt`` is the exact prompt the adapter sent;
+    entry's position. ``prompt`` is the exact prompt the adapter sent,
+    or ``None`` when the invocation failed before a prompt was sent.
     ``response`` holds the application's reply on success, while a
-    failed invocation records the error message in ``error`` instead.
+    failed invocation records a generic error marker in ``error``
+    instead (the detailed message goes to the service log).
     Latency (milliseconds) is always captured; token usage is stored
     when the adapter can report it (``None`` columns otherwise).
     """
@@ -161,7 +164,7 @@ class ExecutionResult(Base):
     entry_id: Mapped[uuid.UUID] = mapped_column(
         sa.Uuid, nullable=False
     )
-    prompt: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    prompt: Mapped[str | None] = mapped_column(sa.Text, nullable=True)
     response: Mapped[str | None] = mapped_column(sa.Text, nullable=True)
     error: Mapped[str | None] = mapped_column(sa.Text, nullable=True)
     latency_ms: Mapped[float] = mapped_column(sa.Float, nullable=False)

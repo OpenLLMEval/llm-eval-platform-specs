@@ -458,14 +458,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         configuration, the run timestamp, and one capture per entry
         (prompt sent, response received, latency, and token usage when
         the adapter reports it). A failing invocation is recorded as a
-        capture with the error message instead of a response; unknown
-        adapters return 400 and unknown datasets return 404. Requires
+        capture with a generic error marker instead of a response;
+        invalid adapter configuration and unknown adapters return 400,
+        and unknown datasets return 404. Requires
         the configured API key in the ``X-API-Key`` header (unless
         unauthenticated access was explicitly opted into at startup).
         """
         try:
             adapter = get_adapter(payload.adapter)
         except UnknownAdapterError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            adapter.validate_config(payload.adapter_config)
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         run = await ExecutionOrchestrator(session).run(
@@ -488,6 +494,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         "/execution-runs",
         tags=["execution"],
         response_model=list[ExecutionRunDetail],
+        dependencies=[Depends(_require_api_key)],
     )
     async def list_execution_runs(
         limit: Annotated[int, Query(ge=1, le=1000)] = 100,
@@ -497,7 +504,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """List recorded execution runs, with their captured results.
 
         Runs are ordered by creation time and paginated with
-        ``limit`` and ``offset`` query parameters.
+        ``limit`` and ``offset`` query parameters. Captured prompts,
+        responses, and configuration are sensitive evaluation data, so
+        reading runs requires the configured API key in the
+        ``X-API-Key`` header (unless unauthenticated access was
+        explicitly opted into at startup).
         """
         runs = await ExecutionRunRepository(session).list(
             limit=limit, offset=offset
@@ -510,12 +521,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         "/execution-runs/{run_id}",
         tags=["execution"],
         response_model=ExecutionRunDetail,
+        dependencies=[Depends(_require_api_key)],
     )
     async def get_execution_run(
         run_id: uuid.UUID,
         session: AsyncSession = Depends(session_dependency),
     ) -> ExecutionRunDetail:
-        """Return one recorded execution run with its captured results."""
+        """Return one recorded execution run with its captured results.
+
+        Captured prompts, responses, and configuration are sensitive
+        evaluation data, so reading a run requires the configured API
+        key in the ``X-API-Key`` header (unless unauthenticated access
+        was explicitly opted into at startup)."""
         run = await ExecutionRunRepository(session).get(run_id)
         if run is None:
             raise HTTPException(

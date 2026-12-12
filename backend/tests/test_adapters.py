@@ -4,11 +4,14 @@ import pytest
 
 from llm_eval.adapters import (
     AdapterRequest,
+    ExecutionAdapter,
+    REDACTED_CONFIG_VALUE,
     StubAdapter,
     TokenUsage,
     UnknownAdapterError,
     available_adapters,
     get_adapter,
+    recordable_config,
 )
 
 
@@ -86,6 +89,39 @@ async def test_stub_adapter_rejects_invalid_prefix_config() -> None:
     request = AdapterRequest(user_query="Hello")
     with pytest.raises(ValueError):
         await adapter.execute(request, {"response_prefix": 42})
+
+
+def test_stub_adapter_validate_config_accepts_valid_config() -> None:
+    adapter = StubAdapter()
+    adapter.validate_config({"response_prefix": "golden-echo"})
+    adapter.validate_config(None)
+
+
+def test_stub_adapter_validate_config_rejects_invalid_config() -> None:
+    adapter = StubAdapter()
+    with pytest.raises(ValueError):
+        adapter.validate_config({"response_prefix": 42})
+
+
+def test_default_validate_config_accepts_any_configuration() -> None:
+    class _MinimalAdapter(ExecutionAdapter):
+        name = "minimal"
+
+        async def execute(self, request, config=None):
+            raise NotImplementedError
+
+    adapter = _MinimalAdapter()
+    adapter.validate_config({"anything": 1})
+    assert adapter.recordable_config_keys == ()
+
+
+def test_recordable_config_redacts_values_outside_the_allowlist() -> None:
+    adapter = StubAdapter()
+    assert recordable_config(
+        adapter, {"response_prefix": "golden-echo", "api_key": "s3cret"}
+    ) == {"response_prefix": "golden-echo", "api_key": REDACTED_CONFIG_VALUE}
+    assert recordable_config(adapter, {}) == {}
+    assert recordable_config(adapter, None) is None
 
 
 def test_token_usage_model() -> None:

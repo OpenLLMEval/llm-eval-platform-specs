@@ -121,6 +121,73 @@ async def test_execute_requires_the_api_key(client: AsyncClient) -> None:
     assert response.status_code == 401
 
 
+async def test_execution_run_reads_require_the_api_key(
+    client: AsyncClient,
+) -> None:
+    """Captured prompts, responses, and config are protected reads."""
+    assert (
+        await client.get("/execution-runs", params={"limit": 10})
+    ).status_code == 401
+    assert (
+        await client.get(f"/execution-runs/{uuid.uuid4()}")
+    ).status_code == 401
+
+
+async def test_execute_invalid_adapter_config_returns_400(
+    client: AsyncClient,
+) -> None:
+    """Invalid adapter configuration is rejected before executing, so
+    it produces a 400 instead of a recorded run of error captures."""
+    dataset = await upload_dataset(client, name="bad-config")
+    response = await client.post(
+        "/execution-runs",
+        json={
+            "dataset_id": dataset["id"],
+            "adapter": "stub",
+            "adapter_config": {"response_prefix": 42},
+        },
+        headers=API_KEY_HEADERS,
+    )
+    assert response.status_code == 400
+    assert "response_prefix" in response.json()["detail"]
+
+    listed = (
+        await client.get("/execution-runs", headers=API_KEY_HEADERS)
+    ).json()
+    assert listed == []
+
+
+async def test_recorded_run_redacts_non_recordable_config(
+    client: AsyncClient,
+) -> None:
+    """Non-recordable config values never reach the recorded run."""
+    dataset = await upload_dataset(client, name="redacted-config")
+    run = (
+        await client.post(
+            "/execution-runs",
+            json={
+                "dataset_id": dataset["id"],
+                "adapter": "stub",
+                "adapter_config": {
+                    "response_prefix": "golden-echo",
+                    "api_key": "s3cret",
+                },
+            },
+            headers=API_KEY_HEADERS,
+        )
+    ).json()
+
+    assert run["adapter_config"] == {
+        "response_prefix": "golden-echo",
+        "api_key": "<redacted>",
+    }
+    # Execution still used the caller-supplied configuration.
+    assert (
+        run["results"][0]["response"]
+        == "golden-echo: What is the refund policy?"
+    )
+
+
 async def test_execute_unknown_adapter_returns_400(
     client: AsyncClient,
 ) -> None:
@@ -157,13 +224,17 @@ async def test_execution_run_round_trip(client: AsyncClient) -> None:
     ).json()
 
     listed = (
-        await client.get("/execution-runs", params={"limit": 10})
+        await client.get(
+            "/execution-runs", params={"limit": 10}, headers=API_KEY_HEADERS
+        )
     ).json()
     assert [run["id"] for run in listed] == [created["id"]]
     assert listed[0]["results"][0]["prompt"] == created["results"][0]["prompt"]
 
     fetched = (
-        await client.get(f"/execution-runs/{created['id']}")
+        await client.get(
+            f"/execution-runs/{created['id']}", headers=API_KEY_HEADERS
+        )
     ).json()
     assert fetched["id"] == created["id"]
     assert [r["position"] for r in fetched["results"]] == [0, 1]
@@ -182,13 +253,21 @@ async def test_execution_run_pagination(client: AsyncClient) -> None:
         created_ids.add(response.json()["id"])
 
     page = (
-        await client.get("/execution-runs", params={"limit": 2, "offset": 1})
+        await client.get(
+            "/execution-runs",
+            params={"limit": 2, "offset": 1},
+            headers=API_KEY_HEADERS,
+        )
     ).json()
     assert len(page) == 2
     assert {run["id"] for run in page} <= created_ids
 
     empty = (
-        await client.get("/execution-runs", params={"limit": 2, "offset": 3})
+        await client.get(
+            "/execution-runs",
+            params={"limit": 2, "offset": 3},
+            headers=API_KEY_HEADERS,
+        )
     ).json()
     assert empty == []
 
@@ -196,5 +275,7 @@ async def test_execution_run_pagination(client: AsyncClient) -> None:
 async def test_get_unknown_execution_run_returns_404(
     client: AsyncClient,
 ) -> None:
-    response = await client.get(f"/execution-runs/{uuid.uuid4()}")
+    response = await client.get(
+        f"/execution-runs/{uuid.uuid4()}", headers=API_KEY_HEADERS
+    )
     assert response.status_code == 404

@@ -38,7 +38,11 @@ def upgrade() -> None:
             server_default=sa.func.now(),
             nullable=False,
         ),
-        sa.ForeignKeyConstraint(["dataset_id"], ["datasets.id"], ondelete="CASCADE"),
+        # dataset_id deliberately carries no foreign key: recorded
+        # runs are evaluation history and must survive dataset deletion
+        # (mirroring execution_results.entry_id below). The dataset is
+        # still identified by id plus the denormalized dataset_name
+        # snapshot.
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index(
@@ -52,7 +56,7 @@ def upgrade() -> None:
         sa.Column("run_id", sa.Uuid(), nullable=False),
         sa.Column("position", sa.Integer(), nullable=False),
         sa.Column("entry_id", sa.Uuid(), nullable=False),
-        sa.Column("prompt", sa.Text(), nullable=False),
+        sa.Column("prompt", sa.Text(), nullable=True),
         sa.Column("response", sa.Text(), nullable=True),
         sa.Column("error", sa.Text(), nullable=True),
         sa.Column("latency_ms", sa.Float(), nullable=False),
