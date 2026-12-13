@@ -25,6 +25,8 @@ def test_migrations_apply_cleanly(tmp_path, monkeypatch) -> None:
         inspector = sa.inspect(engine)
         assert "datasets" in inspector.get_table_names()
         assert "dataset_entries" in inspector.get_table_names()
+        assert "execution_runs" in inspector.get_table_names()
+        assert "execution_results" in inspector.get_table_names()
 
         dataset_columns = {
             column["name"]
@@ -50,6 +52,40 @@ def test_migrations_apply_cleanly(tmp_path, monkeypatch) -> None:
             "retrieved_context",
             "expected_answer",
             "evaluation_criteria",
+            "created_at",
+            "updated_at",
+        }
+
+        run_columns = {
+            column["name"]
+            for column in inspector.get_columns("execution_runs")
+        }
+        assert run_columns == {
+            "id",
+            "dataset_id",
+            "dataset_name",
+            "adapter_name",
+            "adapter_config",
+            "created_at",
+            "updated_at",
+        }
+
+        result_columns = {
+            column["name"]
+            for column in inspector.get_columns("execution_results")
+        }
+        assert result_columns == {
+            "id",
+            "run_id",
+            "position",
+            "entry_id",
+            "prompt",
+            "response",
+            "error",
+            "latency_ms",
+            "prompt_tokens",
+            "completion_tokens",
+            "adapter_metadata",
             "created_at",
             "updated_at",
         }
